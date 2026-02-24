@@ -72,6 +72,8 @@ class GameCache:
                 player1_id          INTEGER NOT NULL DEFAULT 0,
                 player2_id          INTEGER NOT NULL DEFAULT 0,
                 player3_id          INTEGER NOT NULL DEFAULT 0,
+                player_name         TEXT NOT NULL DEFAULT '',
+                team_tricode        TEXT NOT NULL DEFAULT '',
                 home_score          INTEGER NOT NULL DEFAULT 0,
                 away_score          INTEGER NOT NULL DEFAULT 0,
                 score_differential  INTEGER NOT NULL DEFAULT 0,
@@ -154,8 +156,9 @@ class GameCache:
                 INSERT OR IGNORE INTO events
                     (game_id, event_number, period, game_clock_seconds,
                      action_category, player1_id, player2_id, player3_id,
+                     player_name, team_tricode,
                      home_score, away_score, score_differential, description)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -167,6 +170,8 @@ class GameCache:
                         e.player1_id,
                         e.player2_id,
                         e.player3_id,
+                        e.player_name,
+                        e.team_tricode,
                         e.home_score,
                         e.away_score,
                         e.score_differential,
@@ -185,6 +190,7 @@ class GameCache:
             """
             SELECT game_id, event_number, period, game_clock_seconds,
                    action_category, player1_id, player2_id, player3_id,
+                   player_name, team_tricode,
                    home_score, away_score, score_differential, description
             FROM events
             WHERE game_id = ?
@@ -202,10 +208,12 @@ class GameCache:
                 player1_id=r[5],
                 player2_id=r[6],
                 player3_id=r[7],
-                home_score=r[8],
-                away_score=r[9],
-                score_differential=r[10],
-                description=r[11],
+                player_name=r[8],
+                team_tricode=r[9],
+                home_score=r[10],
+                away_score=r[11],
+                score_differential=r[12],
+                description=r[13],
             )
             for r in rows
         ]

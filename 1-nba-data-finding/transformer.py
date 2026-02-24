@@ -76,6 +76,8 @@ class EventTransformer:
         crashing the pipeline.
         """
         events: list[PlayByPlayEvent] = []
+        running_home_score = 0
+        running_away_score = 0
 
         for idx, row in raw_df.iterrows():
             try:
@@ -83,14 +85,24 @@ class EventTransformer:
                 clock_str = row.get("clock", None)
                 game_clock_seconds = _parse_clock_to_seconds(clock_str, period)
 
-                action_type = _safe_int(row.get("actionType", 0))
+                action_type = str(row.get("actionType", "") or "")
                 sub_type = str(row.get("subType", "") or "")
+                description = str(row.get("description", "") or "")
                 action_category = ActionCategory.from_raw_action_type(
-                    action_type, sub_type
+                    action_type, sub_type, description
                 )
 
-                home_score = _safe_int(row.get("scoreHome", 0))
-                away_score = _safe_int(row.get("scoreAway", 0))
+                # Scores are only present on scoring events; carry forward
+                # the last known score for non-scoring rows.
+                raw_home = row.get("scoreHome")
+                raw_away = row.get("scoreAway")
+                if raw_home is not None and str(raw_home).strip():
+                    running_home_score = _safe_int(raw_home)
+                if raw_away is not None and str(raw_away).strip():
+                    running_away_score = _safe_int(raw_away)
+
+                home_score = running_home_score
+                away_score = running_away_score
 
                 event = PlayByPlayEvent(
                     game_id=game_id,
@@ -101,10 +113,12 @@ class EventTransformer:
                     player1_id=_safe_int(row.get("personId", 0)),
                     player2_id=_safe_int(row.get("assistPersonId", 0)),
                     player3_id=_safe_int(row.get("blockPersonId", 0)),
+                    player_name=str(row.get("playerNameI", "") or ""),
+                    team_tricode=str(row.get("teamTricode", "") or ""),
                     home_score=home_score,
                     away_score=away_score,
                     score_differential=home_score - away_score,
-                    description=str(row.get("description", "") or ""),
+                    description=description,
                 )
                 events.append(event)
 

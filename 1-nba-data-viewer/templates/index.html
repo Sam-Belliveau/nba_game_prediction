@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="NBA Play-by-Play Database Viewer" />
+    <title>NBA Data Viewer</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <!-- ====== Sidebar ====== -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <h1><span class="logo">🏀</span> NBA Data Viewer</h1>
+        <p>Play-by-Play Database Browser</p>
+      </div>
+      <nav class="sidebar-nav" id="sidebarNav">
+        <div class="nav-section-title">Navigation</div>
+        <div
+          class="nav-item active"
+          data-view="dashboard"
+          onclick="showDashboard()"
+        >
+          📊&nbsp; Dashboard
+        </div>
+        <div class="nav-section-title">Seasons</div>
+        <div id="seasonLinks">
+          <div class="loading" style="padding: 20px 0">
+            <div class="spinner"></div>
+          </div>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- ====== Main ====== -->
+    <main class="main" id="mainContent"></main>
+
+    <script>
+      // ======================================================================
+      //  State
+      // ======================================================================
+      const ACTION_NAMES = [
+        "FG Made",
+        "FG Missed",
+        "3PT Made",
+        "3PT Missed",
+        "FT Made",
+        "FT Missed",
+        "Off Reb",
+        "Def Reb",
+        "Assist",
+        "Steal",
+        "Block",
+        "Turnover",
+        "Pers Foul",
+        "Shoot Foul",
+        "Off Foul",
+        "Tech Foul",
+        "Flag Foul",
+        "Sub",
+        "Timeout",
+        "Jump Ball",
+        "Violation",
+        "Ejection",
+        "Period Start",
+        "Period End",
+        "Game End",
+        "Replay",
+        "Stoppage",
+        "Dead Reb",
+        "Delay",
+        "Challenge",
+        "Other",
+        "Padding",
+      ];
+
+      let currentView = "dashboard";
+      let overviewData = null;
+
+      // ======================================================================
+      //  Helpers
+      // ======================================================================
+      async function api(path) {
+        const res = await fetch(path);
+        if (!res.ok) throw new Error(`API error ${res.status}`);
+        return res.json();
+      }
+
+      function formatClock(totalSeconds) {
+        const mins = Math.floor(totalSeconds / 60);
+        const secs = Math.floor(totalSeconds % 60);
+        return `${mins}:${secs.toString().padStart(2, "0")}`;
+      }
+
+      function setActiveNav(id) {
+        document
+          .querySelectorAll(".nav-item")
+          .forEach((el) => el.classList.remove("active"));
+        const target =
+          document.querySelector(`.nav-item[data-view="${id}"]`) ||
+          document.querySelector(`.nav-item[data-season="${id}"]`);
+        if (target) target.classList.add("active");
+      }
+
+      const main = document.getElementById("mainContent");
+
+      function showLoading() {
+        main.innerHTML =
+          '<div class="loading"><div class="spinner"></div><span>Loading…</span></div>';
+      }
+
+      // ======================================================================
+      //  Dashboard
+      // ======================================================================
+      async function showDashboard() {
+        currentView = "dashboard";
+        setActiveNav("dashboard");
+        showLoading();
+
+        if (!overviewData) overviewData = await api("/api/overview");
+        const d = overviewData;
+
+        main.innerHTML = `
+    <div class="fade-in">
+      <div class="page-header">
+        <h2>Dashboard</h2>
+        <p class="subtitle">Overview of the NBA play-by-play database</p>
+      </div>
+
+      <div class="stat-grid">
+        <div class="stat-card">
+          <div class="label">Total Games</div>
+          <div class="value accent">${d.total_games.toLocaleString()}</div>
+        </div>
+        <div class="stat-card">
+          <div class="label">Total Events</div>
+          <div class="value green">${d.total_events.toLocaleString()}</div>
+        </div>
+        <div class="stat-card">
+          <div class="label">Seasons</div>
+          <div class="value purple">${d.total_seasons}</div>
+        </div>
+        <div class="stat-card">
+          <div class="label">Avg Events / Game</div>
+          <div class="value orange">${d.total_games ? Math.round(d.total_events / d.total_games).toLocaleString() : "—"}</div>
+        </div>
+      </div>
+
+      <div class="page-header" style="margin-top:8px">
+        <h2 style="font-size:18px">Seasons</h2>
+        <p class="subtitle">Click a season to browse its games</p>
+      </div>
+
+      <div class="season-grid">
+        ${d.season_stats
+          .map(
+            (s) => `
+          <div class="season-card" onclick="showSeason('${s.season}')">
+            <div class="season-name">${s.season}</div>
+            <div class="season-games">${s.games} games</div>
+          </div>
+        `,
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+      }
+
+      // ======================================================================
+      //  Season View
+      // ======================================================================
+      async function showSeason(season) {
+        currentView = "season";
+        setActiveNav(season);
+        showLoading();
+
+        const data = await api(
+          `/api/seasons/${encodeURIComponent(season)}/games`,
+        );
+
+        main.innerHTML = `
+    <div class="fade-in">
+      <div class="breadcrumbs">
+        <a onclick="showDashboard()">Dashboard</a>
+        <span class="sep">›</span>
+        <span>${season}</span>
+      </div>
+
+      <div class="page-header">
+        <h2>Season ${season}</h2>
+        <p class="subtitle">${data.count} games</p>
+      </div>
+
+      <div class="table-wrapper">
+        <div class="table-header">
+          <h3>Games</h3>
+          <span class="count">${data.count} total</span>
+        </div>
+        <div style="max-height: calc(100vh - 240px); overflow-y: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Home</th>
+                <th>Away</th>
+                <th style="text-align:right">Home Score</th>
+                <th style="text-align:right">Away Score</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${data.games
+                .map((g) => {
+                  const homeWon = g.home_score > g.away_score;
+                  return `
+                <tr class="clickable" onclick="showGame('${g.game_id}','${season}')">
+                  <td>${g.game_date}</td>
+                  <td class="team-cell">${g.home_team}</td>
+                  <td class="team-cell">${g.away_team}</td>
+                  <td class="score-cell ${homeWon ? "winner" : "loser"}" style="text-align:right">${g.home_score}</td>
+                  <td class="score-cell ${homeWon ? "loser" : "winner"}" style="text-align:right">${g.away_score}</td>
+                  <td style="font-weight:600;color:${homeWon ? "var(--green)" : "var(--red)"}">
+                    ${homeWon ? g.home_team + " W" : g.away_team + " W"}
+                  </td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+      }
+
+      // ======================================================================
+      //  Game Detail View
+      // ======================================================================
+      async function showGame(gameId, season) {
+        currentView = "game";
+        showLoading();
+
+        const meta = await api(`/api/games/${gameId}`);
+        const homeWon = meta.home_score > meta.away_score;
+
+        main.innerHTML = `
+    <div class="fade-in">
+      <div class="breadcrumbs">
+        <a onclick="showDashboard()">Dashboard</a>
+        <span class="sep">›</span>
+        <a onclick="showSeason('${season}')">${season}</a>
+        <span class="sep">›</span>
+        <span>${meta.home_team} vs ${meta.away_team}</span>
+      </div>
+
+      <div class="game-header">
+        <div class="team-block">
+          <div class="team-abbr">${meta.home_team}</div>
+          <div class="team-label">Home</div>
+        </div>
+        <div class="score-block">
+          <div class="score-display">
+            <span class="${homeWon ? "winner-score" : "loser-score"}">${meta.home_score}</span>
+            <span class="separator">–</span>
+            <span class="${homeWon ? "loser-score" : "winner-score"}">${meta.away_score}</span>
+          </div>
+          <div class="game-date">${meta.game_date} · ${meta.event_count} events</div>
+        </div>
+        <div class="team-block">
+          <div class="team-abbr">${meta.away_team}</div>
+          <div class="team-label">Away</div>
+        </div>
+      </div>
+
+      <div class="table-wrapper" id="eventsWrapper">
+        <div class="table-header">
+          <h3>Play-by-Play</h3>
+          <span class="count" id="eventsCount"></span>
+        </div>
+        <div style="max-height: calc(100vh - 380px); overflow-y: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Period</th>
+                <th>Clock</th>
+                <th>Team</th>
+                <th>Player</th>
+                <th>Action</th>
+                <th style="text-align:right">Home</th>
+                <th style="text-align:right">Away</th>
+                <th style="text-align:right">Diff</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody id="eventsBody"></tbody>
+          </table>
+        </div>
+        <div class="pagination" id="eventsPagination"></div>
+      </div>
+    </div>
+  `;
+
+        loadEvents(gameId, 1);
+      }
+
+      async function loadEvents(gameId, page) {
+        const data = await api(
+          `/api/games/${gameId}/events?page=${page}&per_page=50`,
+        );
+
+        document.getElementById("eventsCount").textContent =
+          `Page ${data.page} of ${data.total_pages} · ${data.total} events`;
+
+        const tbody = document.getElementById("eventsBody");
+        tbody.innerHTML = data.events
+          .map(
+            (e) => `
+    <tr>
+      <td>${e.event_number}</td>
+      <td class="period-cell">Q${e.period}</td>
+      <td class="clock-cell">${formatClock(e.clock)}</td>
+      <td class="team-cell">${e.team || ""}</td>
+      <td class="player-cell">${e.player_name || ""}</td>
+      <td><span class="action-badge cat-${e.action}">${ACTION_NAMES[e.action] || e.action}</span></td>
+      <td class="score-cell" style="text-align:right">${e.home_score}</td>
+      <td class="score-cell" style="text-align:right">${e.away_score}</td>
+      <td style="text-align:right;font-variant-numeric:tabular-nums;font-weight:500;color:${e.diff > 0 ? "var(--green)" : e.diff < 0 ? "var(--red)" : "var(--text-muted)"}">${e.diff > 0 ? "+" : ""}${e.diff}</td>
+      <td style="max-width:300px;white-space:normal;word-break:break-word">${e.description}</td>
+    </tr>
+  `,
+          )
+          .join("");
+
+        const pag = document.getElementById("eventsPagination");
+        pag.innerHTML = `
+    <button ${page <= 1 ? "disabled" : ""} onclick="loadEvents('${gameId}',1)">« First</button>
+    <button ${page <= 1 ? "disabled" : ""} onclick="loadEvents('${gameId}',${page - 1})">‹ Prev</button>
+    <span class="page-info">Page ${data.page} / ${data.total_pages}</span>
+    <button ${page >= data.total_pages ? "disabled" : ""} onclick="loadEvents('${gameId}',${page + 1})">Next ›</button>
+    <button ${page >= data.total_pages ? "disabled" : ""} onclick="loadEvents('${gameId}',${data.total_pages})">Last »</button>
+  `;
+      }
+
+      // ======================================================================
+      //  Init
+      // ======================================================================
+      async function init() {
+        // Load sidebar seasons
+        const overview = await api("/api/overview");
+        overviewData = overview;
+
+        const linksEl = document.getElementById("seasonLinks");
+        linksEl.innerHTML = overview.season_stats
+          .map(
+            (s) => `
+    <div class="nav-item" data-season="${s.season}" onclick="showSeason('${s.season}')">
+      📅&nbsp; ${s.season}
+      <span class="badge">${s.games}</span>
+    </div>
+  `,
+          )
+          .join("");
+
+        showDashboard();
+      }
+
+      init();
+    </script>
+  </body>
+</html>

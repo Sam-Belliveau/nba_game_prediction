@@ -47,57 +47,80 @@ class ActionCategory(enum.IntEnum):
     PADDING = 31
 
     @classmethod
-    def from_raw_action_type(cls, action_type: int, sub_type: str | None = None) -> ActionCategory:
-        """Map raw NBA API actionType integers to canonical categories.
+    def from_raw_action_type(
+        cls,
+        action_type: str,
+        sub_type: str | None = None,
+        description: str | None = None,
+    ) -> ActionCategory:
+        """Map raw NBA API actionType strings to canonical categories.
 
-        The mapping follows the PlayByPlayV3 ACTIONTYPE numbering:
-            1 = Made Shot, 2 = Missed Shot, 3 = Free Throw,
-            4 = Rebound, 5 = Turnover, 6 = Foul, 7 = Violation,
-            8 = Substitution, 9 = Timeout, 10 = Jump Ball,
-            12 = Period Start, 13 = Period End, etc.
+        The PlayByPlayV3 endpoint returns actionType as a string such as
+        "Made Shot", "Missed Shot", "Foul", "Rebound", etc.  We also
+        inspect ``sub_type`` (also a string from the API) for finer
+        classification (e.g. 3-pointer vs 2-pointer, offensive vs
+        defensive rebound).
+
+        For free throws the subType does not indicate make/miss; the
+        ``description`` field is checked instead (misses start with
+        'MISS').
         """
-        sub_type_lower = (sub_type or "").lower()
+        action_lower = (action_type or "").strip().lower()
+        sub_type_lower = (sub_type or "").strip().lower()
+        desc_lower = (description or "").strip().lower()
 
-        mapping: dict[int, ActionCategory] = {
-            10: cls.JUMP_BALL,
-            12: cls.PERIOD_START,
-            13: cls.PERIOD_END,
-            7: cls.VIOLATION,
-            8: cls.SUBSTITUTION,
-            9: cls.TIMEOUT,
-            18: cls.INSTANT_REPLAY,
-            20: cls.STOPPAGE,
+        # --- Simple 1-to-1 mappings ---
+        simple: dict[str, ActionCategory] = {
+            "jump ball": cls.JUMP_BALL,
+            "substitution": cls.SUBSTITUTION,
+            "timeout": cls.TIMEOUT,
+            "violation": cls.VIOLATION,
+            "ejection": cls.EJECTION,
+            "instant replay": cls.INSTANT_REPLAY,
+            "stoppage": cls.STOPPAGE,
         }
+        if action_lower in simple:
+            return simple[action_lower]
 
-        if action_type in mapping:
-            return mapping[action_type]
+        # --- Period events (actionType="period", subType="start"/"end") ---
+        if action_lower == "period":
+            if "start" in sub_type_lower:
+                return cls.PERIOD_START
+            if "end" in sub_type_lower:
+                return cls.PERIOD_END
+            return cls.PERIOD_START  # fallback
 
-        if action_type == 1:
+        # --- Shots ---
+        if action_lower == "made shot":
             if "3pt" in sub_type_lower:
                 return cls.THREE_POINTER_MADE
             return cls.FIELD_GOAL_MADE
 
-        if action_type == 2:
+        if action_lower == "missed shot":
             if "3pt" in sub_type_lower:
                 return cls.THREE_POINTER_MISSED
             return cls.FIELD_GOAL_MISSED
 
-        if action_type == 3:
-            if "miss" in sub_type_lower:
+        # --- Free throws (subType never says miss; check description) ---
+        if action_lower == "free throw":
+            if desc_lower.startswith("miss"):
                 return cls.FREE_THROW_MISSED
             return cls.FREE_THROW_MADE
 
-        if action_type == 4:
+        # --- Rebounds ---
+        if action_lower == "rebound":
             if "offensive" in sub_type_lower:
                 return cls.OFFENSIVE_REBOUND
             if "deadball" in sub_type_lower or "team" in sub_type_lower:
                 return cls.DEADBALL_REBOUND
             return cls.DEFENSIVE_REBOUND
 
-        if action_type == 5:
+        # --- Turnovers ---
+        if action_lower == "turnover":
             return cls.TURNOVER
 
-        if action_type == 6:
+        # --- Fouls ---
+        if action_lower == "foul":
             if "offensive" in sub_type_lower:
                 return cls.OFFENSIVE_FOUL
             if "shooting" in sub_type_lower or "s.foul" in sub_type_lower:
@@ -108,8 +131,17 @@ class ActionCategory(enum.IntEnum):
                 return cls.FLAGRANT_FOUL
             return cls.PERSONAL_FOUL
 
-        if action_type == 11:
-            return cls.EJECTION
+        # --- Delay of game ---
+        if action_lower == "delay" or "delay of game" in action_lower:
+            return cls.DELAY_OF_GAME
+
+        # --- Challenge ---
+        if action_lower == "challenge":
+            return cls.CHALLENGE
+
+        # --- Game end ---
+        if action_lower == "game end" or action_lower == "game":
+            return cls.GAME_END
 
         return cls.OTHER
 
@@ -130,13 +162,17 @@ class PlayByPlayEvent:
     player1_id: int
     player2_id: int
     player3_id: int
+    player_name: str
+    team_tricode: str
     home_score: int
     away_score: int
     score_differential: int
     description: str
 
     def __post_init__(self) -> None:
-        max_allowed = REGULATION_MAX_SECONDS + max(0, self.period - 4) * OVERTIME_PERIOD_SECONDS
+        max_allowed = (
+            REGULATION_MAX_SECONDS + max(0, self.period - 4) * OVERTIME_PERIOD_SECONDS
+        )
         if not (0.0 <= self.game_clock_seconds <= max_allowed):
             object.__setattr__(
                 self,

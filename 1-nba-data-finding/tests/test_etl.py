@@ -66,6 +66,8 @@ def sample_events() -> list[PlayByPlayEvent]:
             player1_id=12345,
             player2_id=0,
             player3_id=0,
+            player_name="A. Horford",
+            team_tricode="BOS",
             home_score=0,
             away_score=0,
             score_differential=0,
@@ -80,6 +82,8 @@ def sample_events() -> list[PlayByPlayEvent]:
             player1_id=12345,
             player2_id=67890,
             player3_id=0,
+            player_name="J. Brown",
+            team_tricode="BOS",
             home_score=2,
             away_score=0,
             score_differential=2,
@@ -199,10 +203,10 @@ class TestEventTransformer:
         raw_data = {
             "clock": ["PT12M00.00S", "PT05M32.00S", "PT00M00.10S"],
             "period": [1, 2, 4],
-            "actionType": [10, 1, 1],
+            "actionType": ["Jump Ball", "Made Shot", "Made Shot"],
             "subType": ["", "", ""],
-            "scoreHome": [0, 50, 100],
-            "scoreAway": [0, 48, 98],
+            "scoreHome": ["", "50", "100"],
+            "scoreAway": ["", "48", "98"],
             "actionNumber": [1, 2, 3],
             "personId": [0, 0, 0],
             "assistPersonId": [0, 0, 0],
@@ -223,7 +227,7 @@ class TestEventTransformer:
         raw_data = {
             "clock": [None],
             "period": [1],
-            "actionType": [1],
+            "actionType": [None],
             "subType": [None],
             "scoreHome": [float("nan")],
             "scoreAway": [float("nan")],
@@ -237,6 +241,46 @@ class TestEventTransformer:
         events = event_transformer.transform(raw_df, "0022400001")
         assert len(events) == 1
         assert events[0].player1_id == 0
+
+    def test_score_carry_forward(self) -> None:
+        """Non-scoring events should inherit the last known score."""
+        event_transformer = EventTransformer()
+        raw_data = {
+            "clock": ["PT12M00.00S", "PT11M50.00S", "PT11M45.00S", "PT11M30.00S"],
+            "period": [1, 1, 1, 1],
+            "actionType": ["Jump Ball", "Made Shot", "Rebound", "Made Shot"],
+            "subType": ["", "Jump Shot", "Defensive Rebound", "Jump Shot"],
+            "scoreHome": ["", "2", "", "4"],
+            "scoreAway": ["", "0", "", "0"],
+            "actionNumber": [1, 2, 3, 4],
+            "personId": [100, 101, 102, 103],
+            "assistPersonId": [0, 0, 0, 0],
+            "blockPersonId": [0, 0, 0, 0],
+            "description": [
+                "Jump Ball",
+                "Layup (2 PTS)",
+                "Smith REBOUND",
+                "Dunk (4 PTS)",
+            ],
+        }
+        raw_df = pd.DataFrame(raw_data)
+        events = event_transformer.transform(raw_df, "0022400001")
+
+        # Event 0: Jump Ball — score starts at 0-0
+        assert events[0].home_score == 0
+        assert events[0].away_score == 0
+
+        # Event 1: Made Shot — score goes to 2-0
+        assert events[1].home_score == 2
+        assert events[1].away_score == 0
+
+        # Event 2: Rebound — no score in API, should carry forward 2-0
+        assert events[2].home_score == 2
+        assert events[2].away_score == 0
+
+        # Event 3: Made Shot — score goes to 4-0
+        assert events[3].home_score == 4
+        assert events[3].away_score == 0
 
 
 # =====================================================================
@@ -274,39 +318,71 @@ class TestRateLimiter:
 
 class TestActionCategoryMapping:
     @pytest.mark.parametrize(
-        "action_type, sub_type, expected",
+        "action_type, sub_type, description, expected",
         [
-            (1, "Layup", ActionCategory.FIELD_GOAL_MADE),
-            (1, "3PT Jump Shot", ActionCategory.THREE_POINTER_MADE),
-            (2, "Layup", ActionCategory.FIELD_GOAL_MISSED),
-            (2, "3PT Jump Shot", ActionCategory.THREE_POINTER_MISSED),
-            (3, "Free Throw 1 of 2", ActionCategory.FREE_THROW_MADE),
-            (3, "Free Throw 1 of 2 Miss", ActionCategory.FREE_THROW_MISSED),
-            (4, "Offensive Rebound", ActionCategory.OFFENSIVE_REBOUND),
-            (4, "Defensive Rebound", ActionCategory.DEFENSIVE_REBOUND),
-            (4, "Team Rebound", ActionCategory.DEADBALL_REBOUND),
-            (5, "Bad Pass", ActionCategory.TURNOVER),
-            (6, "P.Foul", ActionCategory.PERSONAL_FOUL),
-            (6, "Shooting Foul", ActionCategory.SHOOTING_FOUL),
-            (6, "Offensive Foul", ActionCategory.OFFENSIVE_FOUL),
-            (6, "Technical Foul", ActionCategory.TECHNICAL_FOUL),
-            (6, "Flagrant Foul", ActionCategory.FLAGRANT_FOUL),
-            (7, "Kicked Ball", ActionCategory.VIOLATION),
-            (8, "", ActionCategory.SUBSTITUTION),
-            (9, "", ActionCategory.TIMEOUT),
-            (10, "", ActionCategory.JUMP_BALL),
-            (12, "", ActionCategory.PERIOD_START),
-            (13, "", ActionCategory.PERIOD_END),
-            (99, "", ActionCategory.OTHER),
+            (
+                "Made Shot",
+                "Layup",
+                "Brown Layup (2 PTS)",
+                ActionCategory.FIELD_GOAL_MADE,
+            ),
+            (
+                "Made Shot",
+                "3PT Jump Shot",
+                "Brown 3PT (3 PTS)",
+                ActionCategory.THREE_POINTER_MADE,
+            ),
+            (
+                "Missed Shot",
+                "Layup",
+                "MISS Brown Layup",
+                ActionCategory.FIELD_GOAL_MISSED,
+            ),
+            (
+                "Missed Shot",
+                "3PT Jump Shot",
+                "MISS Brown 3PT",
+                ActionCategory.THREE_POINTER_MISSED,
+            ),
+            (
+                "Free Throw",
+                "Free Throw 1 of 2",
+                "Brown Free Throw 1 of 2 (6 PTS)",
+                ActionCategory.FREE_THROW_MADE,
+            ),
+            (
+                "Free Throw",
+                "Free Throw 1 of 2",
+                "MISS Brown Free Throw 1 of 2",
+                ActionCategory.FREE_THROW_MISSED,
+            ),
+            ("Rebound", "Offensive Rebound", "", ActionCategory.OFFENSIVE_REBOUND),
+            ("Rebound", "Defensive Rebound", "", ActionCategory.DEFENSIVE_REBOUND),
+            ("Rebound", "Team Rebound", "", ActionCategory.DEADBALL_REBOUND),
+            ("Turnover", "Bad Pass", "", ActionCategory.TURNOVER),
+            ("Foul", "P.Foul", "", ActionCategory.PERSONAL_FOUL),
+            ("Foul", "Shooting Foul", "", ActionCategory.SHOOTING_FOUL),
+            ("Foul", "Offensive Foul", "", ActionCategory.OFFENSIVE_FOUL),
+            ("Foul", "Technical Foul", "", ActionCategory.TECHNICAL_FOUL),
+            ("Foul", "Flagrant Foul", "", ActionCategory.FLAGRANT_FOUL),
+            ("Violation", "Kicked Ball", "", ActionCategory.VIOLATION),
+            ("Substitution", "", "", ActionCategory.SUBSTITUTION),
+            ("Timeout", "", "", ActionCategory.TIMEOUT),
+            ("Jump Ball", "", "", ActionCategory.JUMP_BALL),
+            ("period", "start", "", ActionCategory.PERIOD_START),
+            ("period", "end", "", ActionCategory.PERIOD_END),
+            ("Instant Replay", "", "", ActionCategory.INSTANT_REPLAY),
+            ("unknown_type", "", "", ActionCategory.OTHER),
         ],
     )
     def test_mapping(
         self,
-        action_type: int,
+        action_type: str,
         sub_type: str,
+        description: str,
         expected: ActionCategory,
     ) -> None:
-        result = ActionCategory.from_raw_action_type(action_type, sub_type)
+        result = ActionCategory.from_raw_action_type(action_type, sub_type, description)
         assert result == expected
 
     def test_all_categories_have_unique_values(self) -> None:
