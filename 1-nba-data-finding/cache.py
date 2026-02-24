@@ -303,3 +303,29 @@ class GameCache:
             home_score_final=row[7],
             away_score_final=row[8],
         )
+
+    def get_incomplete_game_ids(self) -> list[str]:
+        """Return game IDs that have missing/incomplete metadata.
+
+        A game is considered incomplete if it has an empty date, empty
+        home or away team abbreviation, or zero home_team_id.
+        """
+        rows = self._connection.execute(
+            """
+            SELECT game_id FROM games
+            WHERE game_date = ''
+               OR home_team_abbr = ''
+               OR away_team_abbr = ''
+               OR home_team_id = 0
+            """
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def delete_game(self, game_id: str) -> None:
+        """Delete a game and all its events from the cache.
+
+        Used by --repair to allow re-fetching games with bad metadata.
+        """
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM events WHERE game_id = ?", (game_id,))
+            conn.execute("DELETE FROM games WHERE game_id = ?", (game_id,))

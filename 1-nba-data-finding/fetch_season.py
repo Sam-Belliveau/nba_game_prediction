@@ -3,6 +3,7 @@
 Usage:
     python fetch_season.py --season 2024-25
     python fetch_season.py --season 2024-25 --limit 10
+    python fetch_season.py --season 2024-25 --repair
 """
 
 from __future__ import annotations
@@ -71,6 +72,17 @@ def _build_game_metadata_lookup(
     return lookup
 
 
+def _is_metadata_complete(meta: dict) -> bool:
+    """Check if game metadata has all required fields populated."""
+    return bool(
+        meta.get("game_date")
+        and meta.get("home_team_abbreviation")
+        and meta.get("away_team_abbreviation")
+        and meta.get("home_team_id")
+        and meta.get("away_team_id")
+    )
+
+
 def main() -> None:
     signal.signal(signal.SIGINT, _handle_sigint)
 
@@ -88,6 +100,11 @@ def main() -> None:
         type=int,
         default=None,
         help="Maximum number of games to fetch (for testing)",
+    )
+    parser.add_argument(
+        "--repair",
+        action="store_true",
+        help="Re-fetch games with incomplete metadata (missing date, team, or score)",
     )
     parser.add_argument(
         "--config",
@@ -128,6 +145,27 @@ def main() -> None:
         # Step 2: Filter out already-fetched games
         already_cached = cache.get_cached_game_ids()
         remaining_ids = [gid for gid in game_ids if gid not in already_cached]
+
+        # Step 2b: In repair mode, also re-fetch games with bad metadata
+        repair_ids: list[str] = []
+        if args.repair:
+            repair_ids = cache.get_incomplete_game_ids()
+            if repair_ids:
+                logger.info(
+                    "Repair mode: found %d games with incomplete metadata",
+                    len(repair_ids),
+                )
+                # Delete bad games so they get re-fetched cleanly
+                for gid in repair_ids:
+                    cache.delete_game(gid)
+                # Add them to the fetch list if not already there
+                repair_set = set(repair_ids)
+                remaining_ids = [
+                    gid for gid in remaining_ids if gid not in repair_set
+                ] + repair_ids
+            else:
+                logger.info("Repair mode: no games with incomplete metadata found")
+
         logger.info(
             "%d/%d games remaining to fetch",
             len(remaining_ids),
@@ -148,6 +186,7 @@ def main() -> None:
         # Step 4: Fetch each game
         fetched_count = 0
         failed_count = 0
+        skipped_count = 0
 
         for game_id in tqdm(remaining_ids, desc="Fetching games", unit="game"):
             if _INTERRUPTED:
@@ -155,10 +194,24 @@ def main() -> None:
                 break
 
             try:
+                meta_dict = metadata_lookup.get(game_id, {})
+
+                # Validate metadata before fetching play-by-play
+                if not _is_metadata_complete(meta_dict):
+                    logger.warning(
+                        "Skipping game %s — incomplete metadata "
+                        "(date=%r, home=%r, away=%r)",
+                        game_id,
+                        meta_dict.get("game_date", ""),
+                        meta_dict.get("home_team_abbreviation", ""),
+                        meta_dict.get("away_team_abbreviation", ""),
+                    )
+                    skipped_count += 1
+                    continue
+
                 raw_df = fetcher.fetch_play_by_play(game_id)
                 events = event_transformer.transform(raw_df, game_id)
 
-                meta_dict = metadata_lookup.get(game_id, {})
                 from schema import GameMetadata
 
                 metadata = GameMetadata(
@@ -181,10 +234,11 @@ def main() -> None:
                 continue
 
         logger.info(
-            "Done: %d fetched, %d failed, %d total cached",
+            "Done: %d fetched, %d failed, %d skipped (bad metadata), %d total cached",
             fetched_count,
             failed_count,
-            len(already_cached) + fetched_count,
+            skipped_count,
+            len(already_cached) + fetched_count - len(repair_ids),
         )
 
     finally:
