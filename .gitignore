@@ -1,0 +1,50 @@
+# ── Python ──────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ── Virtual environments ────────────────────────────────
+.venv/
+venv/
+ENV/
+
+# ── Distribution / packaging ───────────────────────────
+*.egg-info/
+*.egg
+dist/
+build/
+wheels/
+
+# ── Data & cache (generated at runtime) ────────────────
+data/
+*.db
+*.sqlite3
+*.parquet
+
+# ── Model checkpoints & training artifacts ─────────────
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# ── Logs & metrics ─────────────────────────────────────
+logs/
+*.log
+runs/
+wandb/
+mlruns/
+
+# ── Jupyter / notebooks ────────────────────────────────
+.ipynb_checkpoints/
+
+# ── IDE / editor ───────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ── OS ─────────────────────────────────────────────────
+Thumbs.db
