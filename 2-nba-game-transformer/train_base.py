@@ -1,4 +1,4 @@
-"""Training script for self-supervised next-token pretraining.
+"""Training script for self-supervised next-token pretraining (multi-head).
 
 Usage:
     python train_base.py
@@ -28,12 +28,128 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# Categorical heads: (logit_key, target_key, ignore_index)
+CATEGORICAL_HEADS = [
+    ("logits_action", "target_actions", 31),
+    ("logits_sub_type", "target_sub_types", 65),
+    ("logits_player", "target_players", 0),
+    ("logits_team", "target_teams", 0),
+    ("logits_period", "target_periods", 0),
+    ("logits_shot_result", "target_shot_results", 3),
+    ("logits_location", "target_locations", 3),
+    ("logits_is_field_goal", "target_is_field_goals", 2),
+    ("logits_shot_value", "target_shot_values", 4),
+]
+
+# Continuous targets: ordered to match model output columns
+CONTINUOUS_TARGETS = [
+    "target_game_clock",
+    "target_score_diff",
+    "target_x_legacy",
+    "target_y_legacy",
+    "target_shot_distance",
+    "target_points_total",
+]
+
+# Input keys needed from the batch (everything except targets and padding_mask)
+INPUT_KEYS = [
+    "game_clock",
+    "action_ids",
+    "player_ids",
+    "score_diff",
+    "period_ids",
+    "sub_type_ids",
+    "team_ids",
+    "shot_result_ids",
+    "is_field_goal_ids",
+    "shot_value_ids",
+    "x_legacy",
+    "y_legacy",
+    "shot_distance",
+    "points_total",
+    "location_ids",
+    "padding_mask",
+]
+
+
+def compute_multi_task_loss(
+    outputs: dict[str, torch.Tensor],
+    batch: dict[str, torch.Tensor],
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute the weighted multi-task loss.
+
+    Returns:
+        total_loss: scalar tensor for backpropagation
+        loss_dict: per-head losses for logging
+    """
+    loss_dict: dict[str, float] = {}
+    total_loss = torch.tensor(0.0, device=device)
+
+    # --- Categorical losses (cross-entropy) ---
+    for logit_key, target_key, ignore_idx in CATEGORICAL_HEADS:
+        logits = outputs[logit_key]  # (B, T, C)
+        targets = batch[target_key].to(device)  # (B, T)
+        num_classes = logits.size(-1)
+        # Hash targets to match compact embedding tables (team/player)
+        if target_key in ("target_teams", "target_players"):
+            targets = targets % num_classes
+        flat_targets = targets.reshape(-1)
+        # Guard: if ALL targets are ignore_index, CE returns NaN — skip
+        has_valid = (flat_targets != ignore_idx).any().item()
+        if has_valid:
+            ce_loss = nn.functional.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                flat_targets,
+                ignore_index=ignore_idx,
+            )
+            total_loss = total_loss + ce_loss
+            loss_dict[logit_key.replace("logits_", "ce_")] = ce_loss.item()
+        else:
+            loss_dict[logit_key.replace("logits_", "ce_")] = 0.0
+
+    # --- Continuous losses (MSE) ---
+    pred_continuous = outputs["pred_continuous"]  # (B, T, 6)
+    padding_mask = batch["padding_mask"].to(device)  # (B, T)
+    active_mask = ~padding_mask  # True where NOT padded
+
+    for i, target_key in enumerate(CONTINUOUS_TARGETS):
+        target = batch[target_key].to(device)  # (B, T)
+        pred = pred_continuous[:, :, i]  # (B, T)
+
+        # Normalize to ~[0,1] scale to prevent gradient explosion
+        _NORM = {
+            "target_game_clock": 2880.0,
+            "target_score_diff": 50.0,
+            "target_x_legacy": 250.0,
+            "target_y_legacy": 500.0,
+            "target_shot_distance": 50.0,
+            "target_points_total": 50.0,
+        }
+        norm = _NORM.get(target_key, 1.0)
+
+        # Mask out padded positions
+        if active_mask.any():
+            mse_loss = nn.functional.mse_loss(
+                pred[active_mask] / norm, target[active_mask] / norm
+            )
+        else:
+            mse_loss = torch.tensor(0.0, device=device)
+
+        # Scale down continuous losses relative to categorical ones
+        total_loss = total_loss + 0.1 * mse_loss
+        name = target_key.replace("target_", "mse_")
+        loss_dict[name] = mse_loss.item()
+
+    loss_dict["total"] = total_loss.item()
+    return total_loss, loss_dict
+
+
 def train_one_epoch(
     model: CausalNBATransformer,
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
-    criterion: nn.Module,
     device: torch.device,
     epoch: int,
 ) -> float:
@@ -42,43 +158,32 @@ def train_one_epoch(
     num_batches = 0
 
     for batch_idx, batch in enumerate(dataloader):
-        game_clock = batch["game_clock"].to(device)
-        action_ids = batch["action_ids"].to(device)
-        player_ids = batch["player_ids"].to(device)
-        score_diff = batch["score_diff"].to(device)
-        targets = batch["target_actions"].to(device)
-        padding_mask = batch["padding_mask"].to(device)
+        # Move inputs to device
+        inputs = {k: batch[k].to(device) for k in INPUT_KEYS}
 
         optimizer.zero_grad()
+        outputs = model(**inputs)
 
-        logits, _ = model(
-            game_clock=game_clock,
-            action_ids=action_ids,
-            player_ids=player_ids,
-            score_diff=score_diff,
-            padding_mask=padding_mask,
-        )
-
-        # Flatten for cross-entropy: (B*T, C) vs (B*T,)
-        loss = criterion(
-            logits.reshape(-1, logits.size(-1)),
-            targets.reshape(-1),
-        )
+        loss, loss_dict = compute_multi_task_loss(outputs, batch, device)
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
         scheduler.step()
 
-        total_loss += loss.item()
+        total_loss += loss_dict["total"]
         num_batches += 1
 
         if (batch_idx + 1) % 10 == 0:
+            ce_action = loss_dict.get("ce_action", 0)
+            ce_sub = loss_dict.get("ce_sub_type", 0)
             logger.info(
-                "Epoch %d | Batch %d | Loss: %.4f | LR: %.2e",
+                "Epoch %d | Batch %d | Total: %.4f | CE_act: %.4f | CE_sub: %.4f | LR: %.2e",
                 epoch,
                 batch_idx + 1,
-                loss.item(),
+                loss_dict["total"],
+                ce_action,
+                ce_sub,
                 scheduler.get_last_lr()[0],
             )
 
@@ -150,16 +255,13 @@ def main() -> None:
         T_max=max(total_steps, 1),
     )
 
-    # Loss (ignore padding token)
-    criterion = nn.CrossEntropyLoss(ignore_index=31)
-
     # Training loop
     config.resolved_checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(1, config.epochs + 1):
         epoch_start = time.monotonic()
         avg_loss = train_one_epoch(
-            model, dataloader, optimizer, scheduler, criterion, device, epoch
+            model, dataloader, optimizer, scheduler, device, epoch
         )
         epoch_time = time.monotonic() - epoch_start
 

@@ -36,6 +36,18 @@ class TransformerConfig:
     num_action_categories: int = 32
     num_players: int = 5000
 
+    # New vocabulary sizes for PlayByPlayV3 features
+    num_sub_types: int = 66
+    num_teams: int = 40  # 30 NBA teams + padding/unknown buffer
+    num_shot_results: int = 4  # NONE, MADE, MISSED, PADDING
+    num_shot_values: int = 5  # 0, 1, 2, 3, padding (4)
+    num_locations: int = 4  # UNKNOWN, HOME, AWAY, PADDING
+    num_periods: int = 8  # 1-4 regulation + up to 3 OT + padding (0)
+    num_is_field_goal: int = 3  # 0, 1, padding (2)
+    num_continuous_features: int = (
+        5  # x_legacy, y_legacy, shot_distance, points_total, score_diff
+    )
+
     # Training
     batch_size: int = 32
     learning_rate: float = 3e-4
@@ -85,6 +97,20 @@ class TransformerConfig:
                 "num_action_categories", cls.num_action_categories
             ),
             num_players=model_section.get("num_players", cls.num_players),
+            num_sub_types=model_section.get("num_sub_types", cls.num_sub_types),
+            num_teams=model_section.get("num_teams", cls.num_teams),
+            num_shot_results=model_section.get(
+                "num_shot_results", cls.num_shot_results
+            ),
+            num_shot_values=model_section.get("num_shot_values", cls.num_shot_values),
+            num_locations=model_section.get("num_locations", cls.num_locations),
+            num_periods=model_section.get("num_periods", cls.num_periods),
+            num_is_field_goal=model_section.get(
+                "num_is_field_goal", cls.num_is_field_goal
+            ),
+            num_continuous_features=model_section.get(
+                "num_continuous_features", cls.num_continuous_features
+            ),
             batch_size=training_section.get("batch_size", cls.batch_size),
             learning_rate=training_section.get("learning_rate", cls.learning_rate),
             weight_decay=training_section.get("weight_decay", cls.weight_decay),

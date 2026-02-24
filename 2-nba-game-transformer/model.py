@@ -1,4 +1,4 @@
-"""Causal Continuous-Time NBA Transformer for next-token prediction."""
+"""Causal Continuous-Time NBA Transformer for multi-feature next-token prediction."""
 
 from __future__ import annotations
 
@@ -7,7 +7,18 @@ import torch.nn as nn
 
 from config import TransformerConfig
 from fourier_features import KaiserFourierEmbedding
-from embeddings import ActionEmbedding, PlayerEmbedding, ScoreDifferentialProjection
+from embeddings import (
+    ActionEmbedding,
+    ContinuousFeatureProjection,
+    IsFieldGoalEmbedding,
+    LocationEmbedding,
+    PeriodEmbedding,
+    PlayerEmbedding,
+    ShotResultEmbedding,
+    ShotValueEmbedding,
+    SubTypeEmbedding,
+    TeamEmbedding,
+)
 from fusion import TokenFusion
 
 
@@ -15,16 +26,39 @@ class CausalNBATransformer(nn.Module):
     """Transformer encoder with causal masking for autoregressive prediction.
 
     Architecture:
-        1. Embed each event as a fused token from four streams
+        1. Embed each event as a fused token from multiple streams
         2. Pass through a stack of TransformerEncoderLayers with causal mask
-        3. Project hidden states to next-action logits
+        3. Project hidden states to next-step predictions for ALL features
+
+    Output heads:
+        - Categorical: action, sub_type, player, team, period,
+                       shot_result, location, is_field_goal, shot_value
+        - Continuous:  game_clock, score_diff, x, y, shot_distance, points_total
     """
+
+    # Names and ignore-index for each categorical head
+    CATEGORICAL_HEADS: dict[str, tuple[str, int]] = {
+        "action": ("num_action_categories", 31),
+        "sub_type": ("num_sub_types", 65),
+        "player": ("num_players", -1),  # special: num_players + 1
+        "team": ("num_teams", 0),
+        "period": ("num_periods", 0),
+        "shot_result": ("num_shot_results", 3),
+        "location": ("num_locations", 3),
+        "is_field_goal": ("num_is_field_goal", 2),
+        "shot_value": ("num_shot_values", 4),
+    }
+
+    # Number of regression targets
+    NUM_CONTINUOUS_TARGETS = (
+        6  # game_clock, score_diff, x, y, shot_distance, points_total
+    )
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
 
-        # Embedding streams
+        # ---- Input embedding streams ----
         self.fourier_embedding = KaiserFourierEmbedding(
             d_fourier=config.d_fourier,
             kaiser_beta=config.kaiser_beta,
@@ -37,18 +71,47 @@ class CausalNBATransformer(nn.Module):
             num_players=config.num_players,
             d_model=config.d_model,
         )
-        self.score_projection = ScoreDifferentialProjection(
+        self.sub_type_embedding = SubTypeEmbedding(
+            num_sub_types=config.num_sub_types,
+            d_model=config.d_model,
+        )
+        self.team_embedding = TeamEmbedding(
+            num_teams=config.num_teams,
+            d_model=config.d_model,
+        )
+        self.period_embedding = PeriodEmbedding(
+            num_periods=config.num_periods,
+            d_model=config.d_model,
+        )
+        self.shot_result_embedding = ShotResultEmbedding(
+            num_shot_results=config.num_shot_results,
+            d_model=config.d_model,
+        )
+        self.location_embedding = LocationEmbedding(
+            num_locations=config.num_locations,
+            d_model=config.d_model,
+        )
+        self.shot_value_embedding = ShotValueEmbedding(
+            num_shot_values=config.num_shot_values,
+            d_model=config.d_model,
+        )
+        self.is_field_goal_embedding = IsFieldGoalEmbedding(
+            num_is_field_goal=config.num_is_field_goal,
+            d_model=config.d_model,
+        )
+        self.continuous_projection = ContinuousFeatureProjection(
+            num_features=config.num_continuous_features,
             d_model=config.d_model,
         )
 
-        # Fusion
+        # ---- Fusion ----
         self.token_fusion = TokenFusion(
             d_fourier=config.d_fourier,
             d_model=config.d_model,
             dropout=config.dropout,
         )
 
-        # Transformer encoder
+        # ---- Transformer encoder ----
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=config.d_model,
             nhead=config.n_heads,
@@ -64,8 +127,19 @@ class CausalNBATransformer(nn.Module):
             enable_nested_tensor=False,
         )
 
-        # Output head for next-token prediction
-        self.output_head = nn.Linear(config.d_model, config.num_action_categories)
+        # ---- Output heads (categorical) ----
+        self.head_action = nn.Linear(config.d_model, config.num_action_categories)
+        self.head_sub_type = nn.Linear(config.d_model, config.num_sub_types)
+        self.head_player = nn.Linear(config.d_model, config.num_players + 1)
+        self.head_team = nn.Linear(config.d_model, config.num_teams)
+        self.head_period = nn.Linear(config.d_model, config.num_periods)
+        self.head_shot_result = nn.Linear(config.d_model, config.num_shot_results)
+        self.head_location = nn.Linear(config.d_model, config.num_locations)
+        self.head_is_field_goal = nn.Linear(config.d_model, config.num_is_field_goal)
+        self.head_shot_value = nn.Linear(config.d_model, config.num_shot_values)
+
+        # ---- Output head (continuous regression) ----
+        self.head_continuous = nn.Linear(config.d_model, self.NUM_CONTINUOUS_TARGETS)
 
     def _generate_causal_mask(
         self, sequence_length: int, device: torch.device
@@ -85,42 +159,103 @@ class CausalNBATransformer(nn.Module):
         action_ids: torch.Tensor,
         player_ids: torch.Tensor,
         score_diff: torch.Tensor,
+        period_ids: torch.Tensor,
+        sub_type_ids: torch.Tensor,
+        team_ids: torch.Tensor,
+        shot_result_ids: torch.Tensor,
+        is_field_goal_ids: torch.Tensor,
+        shot_value_ids: torch.Tensor,
+        x_legacy: torch.Tensor,
+        y_legacy: torch.Tensor,
+        shot_distance: torch.Tensor,
+        points_total: torch.Tensor,
+        location_ids: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        **kwargs: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
         """Run the full forward pass.
 
         Args:
-            game_clock:   (B, T) float — cumulative game seconds
-            action_ids:   (B, T) long  — ActionCategory indices
-            player_ids:   (B, T) long  — player ID indices
-            score_diff:   (B, T) float — home minus away score
-            padding_mask: (B, T) bool  — True for padded positions (optional)
+            game_clock:       (B, T) float — cumulative game seconds
+            action_ids:       (B, T) long  — ActionCategory indices
+            player_ids:       (B, T) long  — player ID indices
+            score_diff:       (B, T) float — home minus away score
+            period_ids:       (B, T) long  — period number
+            sub_type_ids:     (B, T) long  — SubTypeCategory indices
+            team_ids:         (B, T) long  — team ID (hashed)
+            shot_result_ids:  (B, T) long  — ShotResult indices
+            is_field_goal_ids: (B, T) long — is_field_goal flag
+            shot_value_ids:   (B, T) long  — shot value
+            x_legacy:         (B, T) float — shot x coordinate
+            y_legacy:         (B, T) float — shot y coordinate
+            shot_distance:    (B, T) float — shot distance
+            points_total:     (B, T) float — running point total
+            location_ids:     (B, T) long  — Location indices
+            padding_mask:     (B, T) bool  — True for padded positions
+            **kwargs:         ignored (allows passing target_ keys without error)
 
         Returns:
-            logits:        (B, T, num_action_categories)
-            hidden_states: (B, T, d_model)
+            Dictionary with keys:
+                'logits_action', 'logits_sub_type', 'logits_player',
+                'logits_team', 'logits_period', 'logits_shot_result',
+                'logits_location', 'logits_is_field_goal', 'logits_shot_value',
+                'pred_continuous', 'hidden_states'
         """
-        # Embed each stream
+        # ---- Embed each stream ----
         fourier = self.fourier_embedding(game_clock)
         action_emb = self.action_embedding(action_ids)
         player_emb = self.player_embedding(player_ids)
-        score_emb = self.score_projection(score_diff)
+        sub_type_emb = self.sub_type_embedding(sub_type_ids)
+        team_emb = self.team_embedding(team_ids)
+        period_emb = self.period_embedding(period_ids)
+        shot_result_emb = self.shot_result_embedding(shot_result_ids)
+        location_emb = self.location_embedding(location_ids)
+        shot_value_emb = self.shot_value_embedding(shot_value_ids)
+        is_fg_emb = self.is_field_goal_embedding(is_field_goal_ids)
 
-        # Fuse into token sequence
-        tokens = self.token_fusion(fourier, action_emb, player_emb, score_emb)
+        # Stack continuous features: (B, T, num_continuous_features)
+        continuous_input = torch.stack(
+            [x_legacy, y_legacy, shot_distance, points_total, score_diff], dim=-1
+        )
+        continuous_emb = self.continuous_projection(continuous_input)
 
-        # Causal mask
+        # ---- Fuse into token sequence ----
+        tokens = self.token_fusion(
+            fourier,
+            action_emb,
+            player_emb,
+            sub_type_emb,
+            team_emb,
+            period_emb,
+            shot_result_emb,
+            location_emb,
+            shot_value_emb,
+            is_fg_emb,
+            continuous_emb,
+        )
+
+        # ---- Causal mask ----
         seq_len = tokens.size(1)
         causal_mask = self._generate_causal_mask(seq_len, device=tokens.device)
 
-        # Transformer encoder
+        # ---- Transformer encoder ----
         hidden_states = self.transformer_encoder(
             tokens,
             mask=causal_mask,
             src_key_padding_mask=padding_mask,
         )
 
-        # Project to action logits
-        logits = self.output_head(hidden_states)
-
-        return logits, hidden_states
+        # ---- Output heads ----
+        return {
+            "logits_action": self.head_action(hidden_states),
+            "logits_sub_type": self.head_sub_type(hidden_states),
+            "logits_player": self.head_player(hidden_states),
+            "logits_team": self.head_team(hidden_states),
+            "logits_period": self.head_period(hidden_states),
+            "logits_shot_result": self.head_shot_result(hidden_states),
+            "logits_location": self.head_location(hidden_states),
+            "logits_is_field_goal": self.head_is_field_goal(hidden_states),
+            "logits_shot_value": self.head_shot_value(hidden_states),
+            "pred_continuous": self.head_continuous(hidden_states),
+            "hidden_states": hidden_states,
+        }

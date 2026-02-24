@@ -182,7 +182,10 @@ def api_game_events(game_id: str):
             SELECT event_number, period, game_clock_seconds,
                    action_category, player1_id, player2_id, player3_id,
                    player_name, team_tricode,
-                   home_score, away_score, score_differential, description
+                   home_score, away_score, score_differential, description,
+                   sub_type_category, team_id, shot_result, is_field_goal,
+                   shot_value, x_legacy, y_legacy, shot_distance,
+                   points_total, location
             FROM events
             WHERE game_id = ?
             ORDER BY event_number
@@ -206,6 +209,16 @@ def api_game_events(game_id: str):
                 "away_score": r["away_score"],
                 "diff": r["score_differential"],
                 "description": r["description"],
+                "sub_type": r["sub_type_category"],
+                "team_id": r["team_id"],
+                "shot_result": r["shot_result"],
+                "is_field_goal": r["is_field_goal"],
+                "shot_value": r["shot_value"],
+                "x": r["x_legacy"],
+                "y": r["y_legacy"],
+                "shot_distance": r["shot_distance"],
+                "points_total": r["points_total"],
+                "location": r["location"],
             }
             for r in rows
         ]

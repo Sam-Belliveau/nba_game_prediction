@@ -37,7 +37,7 @@
 
     <script>
       // ======================================================================
-      //  State
+      //  Name Lookup Tables
       // ======================================================================
       const ACTION_NAMES = [
         "FG Made",
@@ -73,6 +73,122 @@
         "Other",
         "Padding",
       ];
+
+      const SUB_TYPE_NAMES = [
+        "—", // 0 = NONE
+        "Jump Shot",
+        "Layup",
+        "Driving Layup",
+        "Dunk",
+        "Driving Dunk",
+        "Hook Shot",
+        "Tip Shot",
+        "Float Jump",
+        "Fadeaway",
+        "Pullup Jump",
+        "Step Back",
+        "Cutting Layup",
+        "Cutting Dunk",
+        "Putback Layup",
+        "Finger Roll",
+        "Reverse Layup",
+        "Running Layup",
+        "Running Dunk",
+        "Running Jump",
+        "Alley-oop Dunk",
+        "Alley-oop Layup",
+        "Turn Hook",
+        "Turn Fadeaway",
+        "Turn Jump",
+        "Bank Shot",
+        "Driving Float",
+        "Driving Finger Roll",
+        "Driving Reverse",
+        "Running Finger Roll",
+        "Running Pullup",
+        "Running Alley-oop",
+        // Free throws (32-39)
+        "FT 1/1",
+        "FT 1/2",
+        "FT 2/2",
+        "FT 1/3",
+        "FT 2/3",
+        "FT 3/3",
+        "FT Tech",
+        "FT Flag",
+        // Fouls (40-48)
+        "Personal",
+        "Shooting",
+        "Offensive",
+        "Off Charge",
+        "Technical",
+        "Flagrant",
+        "Loose Ball",
+        "Away From Play",
+        "Clear Path",
+        // Rebounds (49-52)
+        "Off Reb",
+        "Def Reb",
+        "Team Reb",
+        "Normal Reb",
+        // Turnovers (53-59)
+        "Bad Pass",
+        "Lost Ball",
+        "Traveling",
+        "Out of Bounds",
+        "Off Foul TO",
+        "Shot Clock",
+        "TO Other",
+        // Period/Timeout (60-63)
+        "Start",
+        "End",
+        "Regular",
+        "Mandatory",
+        // Unknown/Padding
+        "Unknown",
+        "—",
+      ];
+
+      const SHOT_RESULT_NAMES = ["—", "Made", "Missed", "—"];
+      const LOCATION_NAMES = ["—", "Home", "Away", "—"];
+
+      // NBA team ID → tricode fallback (for events missing team_tricode)
+      const TEAM_TRI = {
+        1610612737: "ATL",
+        1610612738: "BOS",
+        1610612739: "CLE",
+        1610612740: "NOP",
+        1610612741: "CHI",
+        1610612742: "DAL",
+        1610612743: "DEN",
+        1610612744: "GSW",
+        1610612745: "HOU",
+        1610612746: "LAC",
+        1610612747: "LAL",
+        1610612748: "MIA",
+        1610612749: "MIL",
+        1610612750: "MIN",
+        1610612751: "BKN",
+        1610612752: "NYK",
+        1610612753: "ORL",
+        1610612754: "IND",
+        1610612755: "PHI",
+        1610612756: "PHX",
+        1610612757: "POR",
+        1610612758: "SAC",
+        1610612759: "TOR",
+        1610612760: "OKC",
+        1610612761: "TOR",
+        1610612762: "UTA",
+        1610612763: "MEM",
+        1610612764: "WAS",
+        1610612765: "DET",
+        1610612766: "CHA",
+      };
+
+      function teamName(e) {
+        return e.team || TEAM_TRI[e.team_id] || "";
+      }
 
       let currentView = "dashboard";
       let overviewData = null;
@@ -278,8 +394,8 @@
           <h3>Play-by-Play</h3>
           <span class="count" id="eventsCount"></span>
         </div>
-        <div style="max-height: calc(100vh - 380px); overflow-y: auto;">
-          <table>
+        <div style="overflow-x: auto; max-height: calc(100vh - 380px); overflow-y: auto;">
+          <table class="events-table">
             <thead>
               <tr>
                 <th>#</th>
@@ -288,9 +404,16 @@
                 <th>Team</th>
                 <th>Player</th>
                 <th>Action</th>
+                <th>Sub-Type</th>
+                <th>Shot</th>
+                <th>Value</th>
+                <th>Coord</th>
+                <th>Dist</th>
                 <th style="text-align:right">Home</th>
                 <th style="text-align:right">Away</th>
                 <th style="text-align:right">Diff</th>
+                <th>Pts Tot</th>
+                <th>Loc</th>
                 <th>Description</th>
               </tr>
             </thead>
@@ -315,22 +438,44 @@
 
         const tbody = document.getElementById("eventsBody");
         tbody.innerHTML = data.events
-          .map(
-            (e) => `
+          .map((e) => {
+            const subName = SUB_TYPE_NAMES[e.sub_type] || "—";
+            const shotName = SHOT_RESULT_NAMES[e.shot_result] || "—";
+            const locName = LOCATION_NAMES[e.location] || "—";
+            const coordStr = e.x || e.y ? `${e.x},${e.y}` : "—";
+            const distStr = e.shot_distance ? `${e.shot_distance}ft` : "—";
+            const shotValStr = e.shot_value ? `${e.shot_value}PT` : "—";
+            const ptsTotStr = e.points_total ? e.points_total : "—";
+            // Shot result badge color
+            const shotClass =
+              e.shot_result === 1
+                ? "shot-made"
+                : e.shot_result === 2
+                  ? "shot-missed"
+                  : "";
+
+            return `
     <tr>
       <td>${e.event_number}</td>
       <td class="period-cell">Q${e.period}</td>
       <td class="clock-cell">${formatClock(e.clock)}</td>
-      <td class="team-cell">${e.team || ""}</td>
+      <td class="team-cell">${teamName(e)}</td>
       <td class="player-cell">${e.player_name || ""}</td>
       <td><span class="action-badge cat-${e.action}">${ACTION_NAMES[e.action] || e.action}</span></td>
+      <td class="sub-type-cell">${subName !== "—" ? `<span class="sub-type-badge">${subName}</span>` : "—"}</td>
+      <td class="${shotClass}">${shotName}</td>
+      <td class="mono-cell">${shotValStr}</td>
+      <td class="mono-cell">${coordStr}</td>
+      <td class="mono-cell">${distStr}</td>
       <td class="score-cell" style="text-align:right">${e.home_score}</td>
       <td class="score-cell" style="text-align:right">${e.away_score}</td>
       <td style="text-align:right;font-variant-numeric:tabular-nums;font-weight:500;color:${e.diff > 0 ? "var(--green)" : e.diff < 0 ? "var(--red)" : "var(--text-muted)"}">${e.diff > 0 ? "+" : ""}${e.diff}</td>
-      <td style="max-width:300px;white-space:normal;word-break:break-word">${e.description}</td>
+      <td class="mono-cell">${ptsTotStr}</td>
+      <td class="loc-cell">${locName}</td>
+      <td style="max-width:260px;white-space:normal;word-break:break-word">${e.description}</td>
     </tr>
-  `,
-          )
+  `;
+          })
           .join("");
 
         const pag = document.getElementById("eventsPagination");

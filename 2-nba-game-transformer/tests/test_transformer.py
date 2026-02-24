@@ -1,7 +1,8 @@
-"""Tests for the Continuous-Time NBA Transformer.
+"""Tests for the Continuous-Time NBA Transformer (multi-head).
 
 Covers tensor shape invariants, Kaiser-windowed Fourier features,
-token fusion, causal mask correctness, and forward+backward pass.
+token fusion, causal mask correctness, and forward+backward pass
+for the multi-head output model.
 """
 
 from __future__ import annotations
@@ -19,7 +20,18 @@ if str(TRANSFORMER_DIR) not in sys.path:
 
 from config import TransformerConfig, resolve_device
 from fourier_features import KaiserFourierEmbedding
-from embeddings import ActionEmbedding, PlayerEmbedding, ScoreDifferentialProjection
+from embeddings import (
+    ActionEmbedding,
+    ContinuousFeatureProjection,
+    IsFieldGoalEmbedding,
+    LocationEmbedding,
+    PeriodEmbedding,
+    PlayerEmbedding,
+    ShotResultEmbedding,
+    ShotValueEmbedding,
+    SubTypeEmbedding,
+    TeamEmbedding,
+)
 from fusion import TokenFusion
 from model import CausalNBATransformer
 
@@ -37,6 +49,14 @@ TEST_CONFIG = TransformerConfig(
     max_sequence_length=20,
     num_action_categories=32,
     num_players=100,
+    num_sub_types=66,
+    num_teams=40,
+    num_shot_results=4,
+    num_shot_values=5,
+    num_locations=4,
+    num_periods=8,
+    num_is_field_goal=3,
+    num_continuous_features=5,
     device_str="cpu",
 )
 
@@ -46,12 +66,23 @@ SEQ_LEN = 10
 
 @pytest.fixture
 def sample_batch() -> dict[str, torch.Tensor]:
-    """Create a small synthetic batch for testing."""
+    """Create a small synthetic batch for testing with all features."""
     return {
         "game_clock": torch.rand(BATCH_SIZE, SEQ_LEN) * 2880.0,
         "action_ids": torch.randint(0, 30, (BATCH_SIZE, SEQ_LEN)),
         "player_ids": torch.randint(0, 100, (BATCH_SIZE, SEQ_LEN)),
         "score_diff": torch.randn(BATCH_SIZE, SEQ_LEN) * 10,
+        "period_ids": torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN)),
+        "sub_type_ids": torch.randint(0, 64, (BATCH_SIZE, SEQ_LEN)),
+        "team_ids": torch.randint(0, 40, (BATCH_SIZE, SEQ_LEN)),
+        "shot_result_ids": torch.randint(0, 3, (BATCH_SIZE, SEQ_LEN)),
+        "is_field_goal_ids": torch.randint(0, 2, (BATCH_SIZE, SEQ_LEN)),
+        "shot_value_ids": torch.randint(0, 4, (BATCH_SIZE, SEQ_LEN)),
+        "x_legacy": torch.randn(BATCH_SIZE, SEQ_LEN) * 100,
+        "y_legacy": torch.randn(BATCH_SIZE, SEQ_LEN) * 100,
+        "shot_distance": torch.rand(BATCH_SIZE, SEQ_LEN) * 30,
+        "points_total": torch.randint(0, 50, (BATCH_SIZE, SEQ_LEN)).float(),
+        "location_ids": torch.randint(0, 3, (BATCH_SIZE, SEQ_LEN)),
         "padding_mask": torch.zeros(BATCH_SIZE, SEQ_LEN, dtype=torch.bool),
     }
 
@@ -173,10 +204,37 @@ class TestEmbeddings:
         ids = torch.randint(0, 100, (BATCH_SIZE, SEQ_LEN))
         assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
 
-    def test_score_projection_shape(self) -> None:
-        proj = ScoreDifferentialProjection(d_model=64)
-        scores = torch.randn(BATCH_SIZE, SEQ_LEN)
-        assert proj(scores).shape == (BATCH_SIZE, SEQ_LEN, 64)
+    def test_sub_type_embedding_shape(self) -> None:
+        emb = SubTypeEmbedding(num_sub_types=66, d_model=64)
+        ids = torch.randint(0, 64, (BATCH_SIZE, SEQ_LEN))
+        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
+
+    def test_team_embedding_shape(self) -> None:
+        emb = TeamEmbedding(num_teams=40, d_model=64)
+        # Pass large NBA-style team IDs — they should be hashed internally
+        ids = torch.tensor([[1610612737, 1610612738]] * BATCH_SIZE)
+        out = emb(ids)
+        assert out.shape == (BATCH_SIZE, 2, 64)
+
+    def test_period_embedding_shape(self) -> None:
+        emb = PeriodEmbedding(num_periods=8, d_model=64)
+        ids = torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN))
+        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
+
+    def test_shot_result_embedding_shape(self) -> None:
+        emb = ShotResultEmbedding(num_shot_results=4, d_model=64)
+        ids = torch.randint(0, 3, (BATCH_SIZE, SEQ_LEN))
+        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
+
+    def test_location_embedding_shape(self) -> None:
+        emb = LocationEmbedding(num_locations=4, d_model=64)
+        ids = torch.randint(0, 3, (BATCH_SIZE, SEQ_LEN))
+        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
+
+    def test_continuous_projection_shape(self) -> None:
+        proj = ContinuousFeatureProjection(num_features=5, d_model=64)
+        features = torch.randn(BATCH_SIZE, SEQ_LEN, 5)
+        assert proj(features).shape == (BATCH_SIZE, SEQ_LEN, 64)
 
 
 # =====================================================================
@@ -188,10 +246,8 @@ class TestTokenFusion:
     def test_output_shape(self) -> None:
         fusion = TokenFusion(d_fourier=16, d_model=64, dropout=0.0)
         fourier = torch.randn(BATCH_SIZE, SEQ_LEN, 16)
-        action = torch.randn(BATCH_SIZE, SEQ_LEN, 64)
-        player = torch.randn(BATCH_SIZE, SEQ_LEN, 64)
-        score = torch.randn(BATCH_SIZE, SEQ_LEN, 64)
-        output = fusion(fourier, action, player, score)
+        streams = [torch.randn(BATCH_SIZE, SEQ_LEN, 64) for _ in range(10)]
+        output = fusion(fourier, *streams)
         assert output.shape == (BATCH_SIZE, SEQ_LEN, 64)
 
 
@@ -237,16 +293,72 @@ class TestCausalMask:
 class TestCausalNBATransformer:
     def test_output_shapes(self, sample_batch: dict[str, torch.Tensor]) -> None:
         model = CausalNBATransformer(TEST_CONFIG)
-        logits, hidden = model(**sample_batch)
+        outputs = model(**sample_batch)
 
-        assert logits.shape == (BATCH_SIZE, SEQ_LEN, TEST_CONFIG.num_action_categories)
-        assert hidden.shape == (BATCH_SIZE, SEQ_LEN, TEST_CONFIG.d_model)
+        # Categorical heads
+        assert outputs["logits_action"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_action_categories,
+        )
+        assert outputs["logits_sub_type"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_sub_types,
+        )
+        assert outputs["logits_player"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_players + 1,
+        )
+        assert outputs["logits_team"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_teams,
+        )
+        assert outputs["logits_period"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_periods,
+        )
+        assert outputs["logits_shot_result"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_shot_results,
+        )
+        assert outputs["logits_location"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_locations,
+        )
+        assert outputs["logits_is_field_goal"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_is_field_goal,
+        )
+        assert outputs["logits_shot_value"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_shot_values,
+        )
+
+        # Continuous head
+        assert outputs["pred_continuous"].shape == (BATCH_SIZE, SEQ_LEN, 6)
+
+        # Hidden states
+        assert outputs["hidden_states"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_model,
+        )
 
     def test_forward_backward_pass(self, sample_batch: dict[str, torch.Tensor]) -> None:
         """The model must be able to compute loss and backpropagate."""
         model = CausalNBATransformer(TEST_CONFIG)
-        logits, _ = model(**sample_batch)
+        outputs = model(**sample_batch)
 
+        # Use action head for loss
+        logits = outputs["logits_action"]
         targets = torch.randint(0, 30, (BATCH_SIZE, SEQ_LEN))
         loss = torch.nn.functional.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
@@ -266,17 +378,36 @@ class TestCausalNBATransformer:
         model.eval()
 
         with torch.no_grad():
-            logits1, _ = model(**sample_batch)
-            logits2, _ = model(**sample_batch)
+            out1 = model(**sample_batch)
+            out2 = model(**sample_batch)
 
-        assert torch.allclose(logits1, logits2, atol=1e-6)
+        assert torch.allclose(out1["logits_action"], out2["logits_action"], atol=1e-6)
+        assert torch.allclose(
+            out1["pred_continuous"], out2["pred_continuous"], atol=1e-6
+        )
 
     def test_logits_are_finite(self, sample_batch: dict[str, torch.Tensor]) -> None:
         model = CausalNBATransformer(TEST_CONFIG)
         model.eval()
         with torch.no_grad():
-            logits, _ = model(**sample_batch)
-        assert torch.isfinite(logits).all()
+            outputs = model(**sample_batch)
+        for key, val in outputs.items():
+            assert torch.isfinite(val).all(), f"{key} contains non-finite values"
+
+    def test_all_heads_produce_different_outputs(
+        self, sample_batch: dict[str, torch.Tensor]
+    ) -> None:
+        """Different categorical heads should produce different logits."""
+        model = CausalNBATransformer(TEST_CONFIG)
+        model.eval()
+        with torch.no_grad():
+            outputs = model(**sample_batch)
+
+        action_sum = outputs["logits_action"].sum().item()
+        sub_type_sum = outputs["logits_sub_type"].sum().item()
+        assert action_sum != sub_type_sum, (
+            "Action and sub_type heads produce identical outputs"
+        )
 
 
 # =====================================================================

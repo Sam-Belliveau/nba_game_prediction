@@ -172,7 +172,7 @@ body {
 .main {
   flex: 1;
   padding: 32px 40px;
-  max-width: 1200px;
+  max-width: 1600px;
 }
 
 /* ---------- breadcrumbs ---------- */
@@ -308,6 +308,15 @@ table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
+}
+
+.events-table {
+  min-width: 1200px;
+}
+
+.events-table th,
+.events-table td {
+  padding: 8px 10px;
 }
 
 thead th {
@@ -670,6 +679,46 @@ tbody tr.clickable:hover td {
 .period-cell {
   font-weight: 600;
   color: var(--teal) !important;
+}
+
+/* ========================================================================
+   PlayByPlayV3 columns
+   ======================================================================== */
+
+.sub-type-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(57, 210, 192, 0.12);
+  color: var(--teal);
+  white-space: nowrap;
+}
+
+.shot-made {
+  font-weight: 600;
+  color: var(--green) !important;
+}
+
+.shot-missed {
+  font-weight: 600;
+  color: var(--red) !important;
+}
+
+.mono-cell {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-family: "SF Mono", "Cascadia Code", "Fira Code", monospace;
+  color: var(--text-muted) !important;
+}
+
+.loc-cell {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary) !important;
 }
 
 /* ========================================================================

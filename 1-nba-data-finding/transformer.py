@@ -10,9 +10,12 @@ import pandas as pd
 from schema import (
     ActionCategory,
     GameMetadata,
+    Location,
     PlayByPlayEvent,
     REGULATION_MAX_SECONDS,
     OVERTIME_PERIOD_SECONDS,
+    ShotResult,
+    SubTypeCategory,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,90 @@ def _safe_int(value: object, default: int = 0) -> int:
         return default
 
 
+# NBA full/short team names → (tricode, team_id)
+_NBA_TEAMS: dict[str, tuple[str, int]] = {
+    "hawks": ("ATL", 1610612737),
+    "atlanta": ("ATL", 1610612737),
+    "celtics": ("BOS", 1610612738),
+    "boston": ("BOS", 1610612738),
+    "cavaliers": ("CLE", 1610612739),
+    "cavs": ("CLE", 1610612739),
+    "cleveland": ("CLE", 1610612739),
+    "pelicans": ("NOP", 1610612740),
+    "new orleans": ("NOP", 1610612740),
+    "bulls": ("CHI", 1610612741),
+    "chicago": ("CHI", 1610612741),
+    "mavericks": ("DAL", 1610612742),
+    "mavs": ("DAL", 1610612742),
+    "dallas": ("DAL", 1610612742),
+    "nuggets": ("DEN", 1610612743),
+    "denver": ("DEN", 1610612743),
+    "warriors": ("GSW", 1610612744),
+    "golden state": ("GSW", 1610612744),
+    "rockets": ("HOU", 1610612745),
+    "houston": ("HOU", 1610612745),
+    "clippers": ("LAC", 1610612746),
+    "la clippers": ("LAC", 1610612746),
+    "lakers": ("LAL", 1610612747),
+    "los angeles lakers": ("LAL", 1610612747),
+    "heat": ("MIA", 1610612748),
+    "miami": ("MIA", 1610612748),
+    "bucks": ("MIL", 1610612749),
+    "milwaukee": ("MIL", 1610612749),
+    "timberwolves": ("MIN", 1610612750),
+    "wolves": ("MIN", 1610612750),
+    "minnesota": ("MIN", 1610612750),
+    "nets": ("BKN", 1610612751),
+    "brooklyn": ("BKN", 1610612751),
+    "knicks": ("NYK", 1610612752),
+    "new york": ("NYK", 1610612752),
+    "magic": ("ORL", 1610612753),
+    "orlando": ("ORL", 1610612753),
+    "pacers": ("IND", 1610612754),
+    "indiana": ("IND", 1610612754),
+    "76ers": ("PHI", 1610612755),
+    "sixers": ("PHI", 1610612755),
+    "philadelphia": ("PHI", 1610612755),
+    "suns": ("PHX", 1610612756),
+    "phoenix": ("PHX", 1610612756),
+    "trail blazers": ("POR", 1610612757),
+    "blazers": ("POR", 1610612757),
+    "portland": ("POR", 1610612757),
+    "kings": ("SAC", 1610612758),
+    "sacramento": ("SAC", 1610612758),
+    "raptors": ("TOR", 1610612761),
+    "toronto": ("TOR", 1610612761),
+    "thunder": ("OKC", 1610612760),
+    "oklahoma city": ("OKC", 1610612760),
+    "jazz": ("UTA", 1610612762),
+    "utah": ("UTA", 1610612762),
+    "grizzlies": ("MEM", 1610612763),
+    "memphis": ("MEM", 1610612763),
+    "wizards": ("WAS", 1610612764),
+    "washington": ("WAS", 1610612764),
+    "pistons": ("DET", 1610612765),
+    "detroit": ("DET", 1610612765),
+    "hornets": ("CHA", 1610612766),
+    "charlotte": ("CHA", 1610612766),
+    "spurs": ("SAS", 1610612759),
+    "san antonio": ("SAS", 1610612759),
+}
+
+
+def _extract_team_from_desc(description: str) -> tuple[str, int]:
+    """Try to extract team tricode and ID from a description string.
+
+    Handles patterns like "Hawks Rebound", "CELTICS Timeout: Regular ...",
+    "Spurs Delay" etc.
+    """
+    desc_lower = description.strip().lower()
+    # Match the first word(s) against known team names
+    for name, (tri, tid) in _NBA_TEAMS.items():
+        if desc_lower.startswith(name):
+            return tri, tid
+    return "", 0
+
+
 class EventTransformer:
     """Converts raw PlayByPlayV3 DataFrames to standardized events."""
 
@@ -78,6 +165,7 @@ class EventTransformer:
         events: list[PlayByPlayEvent] = []
         running_home_score = 0
         running_away_score = 0
+        running_points_total = 0
 
         for idx, row in raw_df.iterrows():
             try:
@@ -92,6 +180,22 @@ class EventTransformer:
                     action_type, sub_type, description
                 )
 
+                # New categorical mappings
+                sub_type_category = SubTypeCategory.from_raw_sub_type(
+                    sub_type, action_type
+                )
+                shot_result = ShotResult.from_raw(str(row.get("shotResult", "") or ""))
+                location = Location.from_raw(str(row.get("location", "") or ""))
+
+                # Infer shot_result for free throws (API doesn't populate shotResult for FTs)
+                action_lower = action_type.strip().lower()
+                if action_lower == "free throw" and shot_result == ShotResult.NONE:
+                    desc_lower = description.strip().lower()
+                    if desc_lower.startswith("miss"):
+                        shot_result = ShotResult.MISSED
+                    else:
+                        shot_result = ShotResult.MADE
+
                 # Scores are only present on scoring events; carry forward
                 # the last known score for non-scoring rows.
                 raw_home = row.get("scoreHome")
@@ -104,6 +208,24 @@ class EventTransformer:
                 home_score = running_home_score
                 away_score = running_away_score
 
+                # pointsTotal: carry forward from last scoring event
+                raw_pts = row.get("pointsTotal")
+                if raw_pts is not None and str(raw_pts).strip():
+                    pts_val = _safe_int(raw_pts)
+                    if pts_val > 0:
+                        running_points_total = pts_val
+                points_total = running_points_total
+
+                # Extract team from raw fields
+                team_tricode = str(row.get("teamTricode", "") or "")
+                team_id = _safe_int(row.get("teamId", 0))
+
+                # Fallback: extract team from description for events
+                # where the API doesn't populate teamTricode/teamId
+                # e.g. "Hawks Rebound", "CELTICS Timeout: Regular ..."
+                if not team_tricode and team_id == 0 and description:
+                    team_tricode, team_id = _extract_team_from_desc(description)
+
                 event = PlayByPlayEvent(
                     game_id=game_id,
                     event_number=_safe_int(row.get("actionNumber", idx)),
@@ -114,11 +236,22 @@ class EventTransformer:
                     player2_id=_safe_int(row.get("assistPersonId", 0)),
                     player3_id=_safe_int(row.get("blockPersonId", 0)),
                     player_name=str(row.get("playerNameI", "") or ""),
-                    team_tricode=str(row.get("teamTricode", "") or ""),
+                    team_tricode=team_tricode,
                     home_score=home_score,
                     away_score=away_score,
                     score_differential=home_score - away_score,
                     description=description,
+                    # New PlayByPlayV3 fields
+                    sub_type_category=sub_type_category,
+                    team_id=team_id,
+                    shot_result=shot_result,
+                    is_field_goal=_safe_int(row.get("isFieldGoal", 0)),
+                    shot_value=_safe_int(row.get("shotValue", 0)),
+                    x_legacy=_safe_int(row.get("xLegacy", 0)),
+                    y_legacy=_safe_int(row.get("yLegacy", 0)),
+                    shot_distance=_safe_int(row.get("shotDistance", 0)),
+                    points_total=points_total,
+                    location=location,
                 )
                 events.append(event)
 

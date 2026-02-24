@@ -11,7 +11,14 @@ import pathlib
 from contextlib import contextmanager
 from typing import Generator
 
-from schema import ActionCategory, PlayByPlayEvent, GameMetadata
+from schema import (
+    ActionCategory,
+    Location,
+    PlayByPlayEvent,
+    GameMetadata,
+    ShotResult,
+    SubTypeCategory,
+)
 
 
 class GameCache:
@@ -24,6 +31,7 @@ class GameCache:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._create_tables()
+        self._migrate_add_v3_columns()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -89,6 +97,34 @@ class GameCache:
             );
             """
         )
+
+    def _migrate_add_v3_columns(self) -> None:
+        """Add PlayByPlayV3 columns if they don't already exist.
+
+        Uses ALTER TABLE ADD COLUMN so existing data is preserved with defaults.
+        """
+        new_columns = [
+            ("sub_type_category", "INTEGER NOT NULL DEFAULT 0"),
+            ("team_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("shot_result", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_field_goal", "INTEGER NOT NULL DEFAULT 0"),
+            ("shot_value", "INTEGER NOT NULL DEFAULT 0"),
+            ("x_legacy", "INTEGER NOT NULL DEFAULT 0"),
+            ("y_legacy", "INTEGER NOT NULL DEFAULT 0"),
+            ("shot_distance", "INTEGER NOT NULL DEFAULT 0"),
+            ("points_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("location", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        existing = {
+            row[1]
+            for row in self._connection.execute("PRAGMA table_info(events)").fetchall()
+        }
+        for col_name, col_def in new_columns:
+            if col_name not in existing:
+                self._connection.execute(
+                    f"ALTER TABLE events ADD COLUMN {col_name} {col_def}"
+                )
+        self._connection.commit()
 
     # ------------------------------------------------------------------
     # Season-level game ID cache
@@ -157,8 +193,12 @@ class GameCache:
                     (game_id, event_number, period, game_clock_seconds,
                      action_category, player1_id, player2_id, player3_id,
                      player_name, team_tricode,
-                     home_score, away_score, score_differential, description)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     home_score, away_score, score_differential, description,
+                     sub_type_category, team_id, shot_result, is_field_goal,
+                     shot_value, x_legacy, y_legacy, shot_distance,
+                     points_total, location)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -176,6 +216,16 @@ class GameCache:
                         e.away_score,
                         e.score_differential,
                         e.description,
+                        e.sub_type_category.value,
+                        e.team_id,
+                        e.shot_result.value,
+                        e.is_field_goal,
+                        e.shot_value,
+                        e.x_legacy,
+                        e.y_legacy,
+                        e.shot_distance,
+                        e.points_total,
+                        e.location.value,
                     )
                     for e in events
                 ],
@@ -191,7 +241,10 @@ class GameCache:
             SELECT game_id, event_number, period, game_clock_seconds,
                    action_category, player1_id, player2_id, player3_id,
                    player_name, team_tricode,
-                   home_score, away_score, score_differential, description
+                   home_score, away_score, score_differential, description,
+                   sub_type_category, team_id, shot_result, is_field_goal,
+                   shot_value, x_legacy, y_legacy, shot_distance,
+                   points_total, location
             FROM events
             WHERE game_id = ?
             ORDER BY event_number
@@ -214,6 +267,16 @@ class GameCache:
                 away_score=r[11],
                 score_differential=r[12],
                 description=r[13],
+                sub_type_category=SubTypeCategory(r[14]),
+                team_id=r[15],
+                shot_result=ShotResult(r[16]),
+                is_field_goal=r[17],
+                shot_value=r[18],
+                x_legacy=r[19],
+                y_legacy=r[20],
+                shot_distance=r[21],
+                points_total=r[22],
+                location=Location(r[23]),
             )
             for r in rows
         ]

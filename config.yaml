@@ -14,6 +14,14 @@ model:
   max_sequence_length: 600
   num_action_categories: 32
   num_players: 5000
+  num_sub_types: 66
+  num_teams: 40
+  num_shot_results: 4
+  num_shot_values: 5
+  num_locations: 4
+  num_periods: 8
+  num_is_field_goal: 3
+  num_continuous_features: 5
 
 training:
   batch_size: 32

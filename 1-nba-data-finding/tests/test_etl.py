@@ -1,7 +1,9 @@
 """Tests for the NBA ETL pipeline.
 
 Covers caching deduplication, event transformation clock bounds,
-rate limiter timing, API retry logic, and action category mapping.
+rate limiter timing, API retry logic, action category mapping,
+PlayByPlayV3 sub-type mapping, team extraction from descriptions,
+free throw shot result inference, and points total carry-forward.
 """
 
 from __future__ import annotations
@@ -21,8 +23,20 @@ if str(ETL_DIR) not in sys.path:
 
 from cache import GameCache
 from rate_limiter import RateLimiter
-from schema import ActionCategory, GameMetadata, PlayByPlayEvent, REGULATION_MAX_SECONDS
-from transformer import EventTransformer, _parse_clock_to_seconds
+from schema import (
+    ActionCategory,
+    GameMetadata,
+    Location,
+    PlayByPlayEvent,
+    REGULATION_MAX_SECONDS,
+    ShotResult,
+    SubTypeCategory,
+)
+from transformer import (
+    EventTransformer,
+    _extract_team_from_desc,
+    _parse_clock_to_seconds,
+)
 
 
 # =====================================================================
@@ -440,3 +454,363 @@ class TestFetcherRetry:
 
         with pytest.raises(FetchError):
             fetcher._call_with_retry(always_fails)
+
+
+# =====================================================================
+# SubTypeCategory Mapping Tests
+# =====================================================================
+
+
+class TestSubTypeCategoryMapping:
+    """Test context-aware sub-type mapping from PlayByPlayV3 data."""
+
+    @pytest.mark.parametrize(
+        "sub_type,action_type,expected",
+        [
+            # Rebounds — API sends short strings like "Defensive"
+            ("Defensive", "Rebound", SubTypeCategory.REBOUND_DEFENSIVE),
+            ("Offensive", "Rebound", SubTypeCategory.REBOUND_OFFENSIVE),
+            ("Team", "Rebound", SubTypeCategory.REBOUND_TEAM),
+            ("Normal", "Rebound", SubTypeCategory.REBOUND_NORMAL),
+            # Timeouts — similarly short
+            ("Regular", "Timeout", SubTypeCategory.TIMEOUT_REGULAR),
+            ("Mandatory", "Timeout", SubTypeCategory.TIMEOUT_MANDATORY),
+            # Fouls — "Offensive" without rebound context → foul
+            ("Offensive", "Foul", SubTypeCategory.FOUL_OFFENSIVE),
+            ("Shooting", "Foul", SubTypeCategory.FOUL_SHOOTING),
+            ("Offensive Charge", "Foul", SubTypeCategory.FOUL_OFFENSIVE_CHARGE),
+            # Shots — action_type doesn't matter for detailed subType
+            ("Jump Shot", None, SubTypeCategory.JUMP_SHOT),
+            ("Driving Layup", "Made Shot", SubTypeCategory.DRIVING_LAYUP),
+            ("3PT Jump Shot", "Missed Shot", SubTypeCategory.JUMP_SHOT),
+            # Free throws
+            ("Free Throw 1 of 2", "Free Throw", SubTypeCategory.FREE_THROW_1_OF_2),
+            ("Free Throw 3 of 3", "Free Throw", SubTypeCategory.FREE_THROW_3_OF_3),
+            # Long rebound strings still work
+            ("Offensive Rebound", None, SubTypeCategory.REBOUND_OFFENSIVE),
+            ("Defensive Rebound", None, SubTypeCategory.REBOUND_DEFENSIVE),
+            # Empty/None
+            ("", None, SubTypeCategory.NONE),
+            (None, None, SubTypeCategory.NONE),
+            # Unknown
+            ("some_unknown_thing", None, SubTypeCategory.UNKNOWN),
+        ],
+    )
+    def test_mapping(
+        self,
+        sub_type: str | None,
+        action_type: str | None,
+        expected: SubTypeCategory,
+    ) -> None:
+        result = SubTypeCategory.from_raw_sub_type(sub_type, action_type)
+        assert result == expected, (
+            f"from_raw_sub_type({sub_type!r}, {action_type!r}) = {result.name}, expected {expected.name}"
+        )
+
+    def test_all_sub_types_have_unique_values(self) -> None:
+        values = [c.value for c in SubTypeCategory]
+        assert len(values) == len(set(values))
+
+    def test_padding_is_last_sub_type(self) -> None:
+        assert SubTypeCategory.PADDING.value == 65
+
+
+# =====================================================================
+# Team Extraction from Description Tests
+# =====================================================================
+
+
+class TestTeamExtractionFromDescription:
+    """Test extracting team tricode/ID from event description strings."""
+
+    @pytest.mark.parametrize(
+        "description,expected_tri,expected_id",
+        [
+            ("Hawks Rebound", "ATL", 1610612737),
+            ("CELTICS Timeout: Regular (Full 1 Short 0)", "BOS", 1610612738),
+            ("Spurs Delay", "SAS", 1610612759),
+            ("Trail Blazers Rebound", "POR", 1610612757),
+            ("76ers Rebound", "PHI", 1610612755),
+            ("Lakers Timeout: Mandatory", "LAL", 1610612747),
+            ("Knicks Rebound", "NYK", 1610612752),
+            ("Thunder Rebound", "OKC", 1610612760),
+            # No match
+            ("J. Brown REBOUND (Off:0 Def:1)", "", 0),
+            ("", "", 0),
+            # City names
+            ("Golden State Rebound", "GSW", 1610612744),
+        ],
+    )
+    def test_extract_team(
+        self,
+        description: str,
+        expected_tri: str,
+        expected_id: int,
+    ) -> None:
+        tri, tid = _extract_team_from_desc(description)
+        assert tri == expected_tri, (
+            f"tricode for {description!r}: got {tri!r}, expected {expected_tri!r}"
+        )
+        assert tid == expected_id, (
+            f"team_id for {description!r}: got {tid}, expected {expected_id}"
+        )
+
+
+# =====================================================================
+# ShotResult and Location Enum Tests
+# =====================================================================
+
+
+class TestShotResultAndLocation:
+    """Test ShotResult and Location enum parsing."""
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("Made", ShotResult.MADE),
+            ("Missed", ShotResult.MISSED),
+            ("", ShotResult.NONE),
+            (None, ShotResult.NONE),
+        ],
+    )
+    def test_shot_result_from_raw(self, raw, expected) -> None:
+        result = ShotResult.from_raw(raw or "")
+        assert result == expected
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("Home", Location.HOME),
+            ("Away", Location.AWAY),
+            ("", Location.UNKNOWN),
+            (None, Location.UNKNOWN),
+        ],
+    )
+    def test_location_from_raw(self, raw, expected) -> None:
+        result = Location.from_raw(raw or "")
+        assert result == expected
+
+
+# =====================================================================
+# Transformer PlayByPlayV3 Integration Tests
+# =====================================================================
+
+
+class TestTransformerV3Fields:
+    """Test EventTransformer extracts V3 fields correctly."""
+
+    @pytest.fixture
+    def transformer(self) -> EventTransformer:
+        return EventTransformer()
+
+    def _make_df(self, rows: list[dict]) -> pd.DataFrame:
+        """Build a DataFrame with defaults matching PlayByPlayV3 structure."""
+        defaults = {
+            "actionNumber": 1,
+            "clock": "PT12M00.00S",
+            "period": 1,
+            "actionType": "",
+            "subType": "",
+            "description": "",
+            "personId": 0,
+            "teamId": 0,
+            "teamTricode": "",
+            "playerNameI": "",
+            "scoreHome": None,
+            "scoreAway": None,
+            "shotResult": "",
+            "isFieldGoal": 0,
+            "shotValue": 0,
+            "xLegacy": 0,
+            "yLegacy": 0,
+            "shotDistance": 0,
+            "pointsTotal": None,
+            "location": "",
+        }
+        full_rows = [{**defaults, **r} for r in rows]
+        return pd.DataFrame(full_rows)
+
+    def test_free_throw_made_inferred(self, transformer) -> None:
+        """Free throws should infer MADE when description doesn't start with MISS."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Free Throw",
+                    "subType": "Free Throw 1 of 2",
+                    "description": "Brown Free Throw 1 of 2 (6 PTS)",
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert len(events) == 1
+        assert events[0].shot_result == ShotResult.MADE
+
+    def test_free_throw_missed_inferred(self, transformer) -> None:
+        """Free throws should infer MISSED when description starts with MISS."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Free Throw",
+                    "subType": "Free Throw 1 of 2",
+                    "description": "MISS Brown Free Throw 1 of 2",
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert len(events) == 1
+        assert events[0].shot_result == ShotResult.MISSED
+
+    def test_field_goal_shot_result_preserved(self, transformer) -> None:
+        """Made/missed shots should use the API shotResult field directly."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Made Shot",
+                    "subType": "Jump Shot",
+                    "description": "Brown 20' Jump Shot (2 PTS)",
+                    "shotResult": "Made",
+                    "isFieldGoal": 1,
+                    "shotValue": 2,
+                    "xLegacy": 50,
+                    "yLegacy": 100,
+                    "shotDistance": 20,
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].shot_result == ShotResult.MADE
+        assert events[0].is_field_goal == 1
+        assert events[0].shot_value == 2
+        assert events[0].x_legacy == 50
+        assert events[0].y_legacy == 100
+        assert events[0].shot_distance == 20
+
+    def test_points_total_carry_forward(self, transformer) -> None:
+        """pointsTotal should carry forward from the last scoring event."""
+        df = self._make_df(
+            [
+                {
+                    "actionNumber": 1,
+                    "actionType": "Made Shot",
+                    "subType": "Layup",
+                    "description": "Brown Layup (2 PTS)",
+                    "pointsTotal": 2,
+                    "scoreHome": "2",
+                    "scoreAway": "0",
+                    "shotResult": "Made",
+                },
+                {
+                    "actionNumber": 2,
+                    "actionType": "Rebound",
+                    "subType": "Defensive",
+                    "description": "Hawks Rebound",
+                    # pointsTotal is empty for non-scoring events
+                },
+                {
+                    "actionNumber": 3,
+                    "actionType": "Made Shot",
+                    "subType": "Jump Shot",
+                    "description": "Tatum Jump Shot (5 PTS)",
+                    "pointsTotal": 5,
+                    "scoreHome": "2",
+                    "scoreAway": "3",
+                    "shotResult": "Made",
+                },
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].points_total == 2
+        assert events[1].points_total == 2, "Should carry forward from event 1"
+        assert events[2].points_total == 5
+
+    def test_team_extracted_from_description(self, transformer) -> None:
+        """Team should be extracted from description when API leaves it empty."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Rebound",
+                    "subType": "Team",
+                    "description": "Hawks Rebound",
+                    "teamTricode": "",
+                    "teamId": 0,
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].team_tricode == "ATL"
+        assert events[0].team_id == 1610612737
+
+    def test_timeout_team_extracted(self, transformer) -> None:
+        """Timeout team should be extracted from description."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Timeout",
+                    "subType": "Regular",
+                    "description": "CELTICS Timeout: Regular (Full 1 Short 0)",
+                    "teamTricode": "",
+                    "teamId": 0,
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].team_tricode == "BOS"
+        assert events[0].team_id == 1610612738
+        assert events[0].sub_type_category == SubTypeCategory.TIMEOUT_REGULAR
+
+    def test_rebound_subtype_context_aware(self, transformer) -> None:
+        """Rebounds with short subType should map correctly."""
+        df = self._make_df(
+            [
+                {
+                    "actionNumber": 1,
+                    "actionType": "Rebound",
+                    "subType": "Defensive",
+                    "description": "Brown REBOUND (Off:0 Def:1)",
+                    "teamTricode": "BOS",
+                    "teamId": 1610612738,
+                },
+                {
+                    "actionNumber": 2,
+                    "actionType": "Rebound",
+                    "subType": "Offensive",
+                    "description": "Brown REBOUND (Off:1 Def:0)",
+                    "teamTricode": "BOS",
+                    "teamId": 1610612738,
+                },
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].sub_type_category == SubTypeCategory.REBOUND_DEFENSIVE
+        assert events[1].sub_type_category == SubTypeCategory.REBOUND_OFFENSIVE
+
+    def test_location_parsed(self, transformer) -> None:
+        """Location field should be parsed from raw API value."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Jump Ball",
+                    "description": "Jump Ball",
+                    "location": "Home",
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].location == Location.HOME
+
+    def test_team_tricode_preserved_when_present(self, transformer) -> None:
+        """When API provides teamTricode, don't override it from description."""
+        df = self._make_df(
+            [
+                {
+                    "actionType": "Rebound",
+                    "subType": "Defensive",
+                    "description": "Brown REBOUND (Off:0 Def:1)",
+                    "teamTricode": "BOS",
+                    "teamId": 1610612738,
+                }
+            ]
+        )
+        events = transformer.transform(df, "TEST001")
+        assert events[0].team_tricode == "BOS"
+        assert events[0].team_id == 1610612738
