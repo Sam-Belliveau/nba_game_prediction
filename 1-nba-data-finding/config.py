@@ -34,17 +34,20 @@ class ETLConfig:
         with open(config_path) as fh:
             raw = yaml.safe_load(fh)
 
+        # Build a defaults instance — we can't use cls.<field> directly
+        # because slots=True turns class-level defaults into descriptors.
+        defaults = cls()
         data_section = raw.get("data", {})
         return cls(
-            cache_db_path=data_section.get("cache_db_path", cls.cache_db_path),
+            cache_db_path=data_section.get("cache_db_path", defaults.cache_db_path),
             request_delay_seconds=data_section.get(
-                "request_delay_seconds", cls.request_delay_seconds
+                "request_delay_seconds", defaults.request_delay_seconds
             ),
-            max_retries=data_section.get("max_retries", cls.max_retries),
+            max_retries=data_section.get("max_retries", defaults.max_retries),
             backoff_base_seconds=data_section.get(
-                "backoff_base_seconds", cls.backoff_base_seconds
+                "backoff_base_seconds", defaults.backoff_base_seconds
             ),
             max_backoff_seconds=data_section.get(
-                "max_backoff_seconds", cls.max_backoff_seconds
+                "max_backoff_seconds", defaults.max_backoff_seconds
             ),
         )
