@@ -6,10 +6,9 @@ import torch
 import torch.nn as nn
 
 from config import TransformerConfig
-from fourier_features import KaiserFourierEmbedding
+from fourier_features import KaiserFourierEmbedding, ContinuousFourierEncoder
 from embeddings import (
     ActionEmbedding,
-    ContinuousFeatureProjection,
     IsFieldGoalEmbedding,
     LocationEmbedding,
     PeriodEmbedding,
@@ -22,18 +21,32 @@ from embeddings import (
 from fusion import TokenFusion
 
 
+# Continuous features that get per-feature Fourier embedding output heads
+CONTINUOUS_FEATURE_NAMES = [
+    "score_diff",
+    "points_total",
+    "shot_distance",
+    "x_legacy",
+    "y_legacy",
+]
+
+
 class CausalNBATransformer(nn.Module):
     """Transformer encoder with causal masking for autoregressive prediction.
 
     Architecture:
         1. Embed each event as a fused token from multiple streams
+           - Categorical features → learned embedding tables
+           - Continuous features → Kaiser-Fourier encoding → linear projection
         2. Pass through a stack of TransformerEncoderLayers with causal mask
         3. Project hidden states to next-step predictions for ALL features
 
     Output heads:
         - Categorical: action, sub_type, player, team, period,
                        shot_result, location, is_field_goal, shot_value
-        - Continuous:  game_clock, score_diff, x, y, shot_distance, points_total
+        - Continuous (Fourier embedding space):
+                       game_clock, score_diff, points_total,
+                       shot_distance, x_legacy, y_legacy
     """
 
     # Names and ignore-index for each categorical head
@@ -48,11 +61,6 @@ class CausalNBATransformer(nn.Module):
         "is_field_goal": ("num_is_field_goal", 2),
         "shot_value": ("num_shot_values", 4),
     }
-
-    # Number of regression targets
-    NUM_CONTINUOUS_TARGETS = (
-        6  # game_clock, score_diff, x, y, shot_distance, points_total
-    )
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
@@ -99,9 +107,19 @@ class CausalNBATransformer(nn.Module):
             num_is_field_goal=config.num_is_field_goal,
             d_model=config.d_model,
         )
-        self.continuous_projection = ContinuousFeatureProjection(
-            num_features=config.num_continuous_features,
-            d_model=config.d_model,
+
+        # ---- Continuous features: per-feature Kaiser-Fourier encoding ----
+        self.continuous_fourier = ContinuousFourierEncoder(
+            d_score_diff=config.d_fourier_score_diff,
+            d_points_total=config.d_fourier_points_total,
+            d_shot_distance=config.d_fourier_shot_distance,
+            d_x_legacy=config.d_fourier_x_legacy,
+            d_y_legacy=config.d_fourier_y_legacy,
+            kaiser_beta=config.kaiser_beta,
+        )
+        # Project concatenated Fourier features to d_model for fusion
+        self.continuous_projection = nn.Linear(
+            self.continuous_fourier.total_d, config.d_model
         )
 
         # ---- Fusion ----
@@ -138,8 +156,17 @@ class CausalNBATransformer(nn.Module):
         self.head_is_field_goal = nn.Linear(config.d_model, config.num_is_field_goal)
         self.head_shot_value = nn.Linear(config.d_model, config.num_shot_values)
 
-        # ---- Output head (continuous regression) ----
-        self.head_continuous = nn.Linear(config.d_model, self.NUM_CONTINUOUS_TARGETS)
+        # ---- Output heads (continuous — predict in Fourier embedding space) ----
+        self.head_game_clock = nn.Linear(config.d_model, config.d_fourier)
+        self.head_score_diff = nn.Linear(config.d_model, config.d_fourier_score_diff)
+        self.head_points_total = nn.Linear(
+            config.d_model, config.d_fourier_points_total
+        )
+        self.head_shot_distance = nn.Linear(
+            config.d_model, config.d_fourier_shot_distance
+        )
+        self.head_x_legacy = nn.Linear(config.d_model, config.d_fourier_x_legacy)
+        self.head_y_legacy = nn.Linear(config.d_model, config.d_fourier_y_legacy)
 
     def _generate_causal_mask(
         self, sequence_length: int, device: torch.device
@@ -199,7 +226,9 @@ class CausalNBATransformer(nn.Module):
                 'logits_action', 'logits_sub_type', 'logits_player',
                 'logits_team', 'logits_period', 'logits_shot_result',
                 'logits_location', 'logits_is_field_goal', 'logits_shot_value',
-                'pred_continuous', 'hidden_states'
+                'pred_game_clock', 'pred_score_diff', 'pred_points_total',
+                'pred_shot_distance', 'pred_x_legacy', 'pred_y_legacy',
+                'hidden_states'
         """
         # ---- Embed each stream ----
         fourier = self.fourier_embedding(game_clock)
@@ -213,11 +242,15 @@ class CausalNBATransformer(nn.Module):
         shot_value_emb = self.shot_value_embedding(shot_value_ids)
         is_fg_emb = self.is_field_goal_embedding(is_field_goal_ids)
 
-        # Stack continuous features: (B, T, num_continuous_features)
-        continuous_input = torch.stack(
-            [x_legacy, y_legacy, shot_distance, points_total, score_diff], dim=-1
+        # Per-feature Kaiser-Fourier encoding → project to d_model
+        continuous_fourier = self.continuous_fourier(
+            score_diff=score_diff,
+            points_total=points_total,
+            shot_distance=shot_distance,
+            x_legacy=x_legacy,
+            y_legacy=y_legacy,
         )
-        continuous_emb = self.continuous_projection(continuous_input)
+        continuous_emb = self.continuous_projection(continuous_fourier)
 
         # ---- Fuse into token sequence ----
         tokens = self.token_fusion(
@@ -247,6 +280,7 @@ class CausalNBATransformer(nn.Module):
 
         # ---- Output heads ----
         return {
+            # Categorical
             "logits_action": self.head_action(hidden_states),
             "logits_sub_type": self.head_sub_type(hidden_states),
             "logits_player": self.head_player(hidden_states),
@@ -256,6 +290,12 @@ class CausalNBATransformer(nn.Module):
             "logits_location": self.head_location(hidden_states),
             "logits_is_field_goal": self.head_is_field_goal(hidden_states),
             "logits_shot_value": self.head_shot_value(hidden_states),
-            "pred_continuous": self.head_continuous(hidden_states),
+            # Continuous (Fourier embedding space predictions)
+            "pred_game_clock": self.head_game_clock(hidden_states),
+            "pred_score_diff": self.head_score_diff(hidden_states),
+            "pred_points_total": self.head_points_total(hidden_states),
+            "pred_shot_distance": self.head_shot_distance(hidden_states),
+            "pred_x_legacy": self.head_x_legacy(hidden_states),
+            "pred_y_legacy": self.head_y_legacy(hidden_states),
             "hidden_states": hidden_states,
         }

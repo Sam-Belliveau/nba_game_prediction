@@ -44,9 +44,22 @@ class TransformerConfig:
     num_locations: int = 4  # UNKNOWN, HOME, AWAY, PADDING
     num_periods: int = 8  # 1-4 regulation + up to 3 OT + padding (0)
     num_is_field_goal: int = 3  # 0, 1, padding (2)
-    num_continuous_features: int = (
-        5  # x_legacy, y_legacy, shot_distance, points_total, score_diff
-    )
+    # Per-feature Fourier dimensions (importance-scaled)
+    d_fourier_score_diff: int = 32
+    d_fourier_points_total: int = 32
+    d_fourier_shot_distance: int = 12
+    d_fourier_x_legacy: int = 12
+    d_fourier_y_legacy: int = 12
+
+    @property
+    def d_fourier_continuous_total(self) -> int:
+        return (
+            self.d_fourier_score_diff
+            + self.d_fourier_points_total
+            + self.d_fourier_shot_distance
+            + self.d_fourier_x_legacy
+            + self.d_fourier_y_legacy
+        )
 
     # Training
     batch_size: int = 32
@@ -108,8 +121,20 @@ class TransformerConfig:
             num_is_field_goal=model_section.get(
                 "num_is_field_goal", cls.num_is_field_goal
             ),
-            num_continuous_features=model_section.get(
-                "num_continuous_features", cls.num_continuous_features
+            d_fourier_score_diff=model_section.get(
+                "d_fourier_score_diff", cls.d_fourier_score_diff
+            ),
+            d_fourier_points_total=model_section.get(
+                "d_fourier_points_total", cls.d_fourier_points_total
+            ),
+            d_fourier_shot_distance=model_section.get(
+                "d_fourier_shot_distance", cls.d_fourier_shot_distance
+            ),
+            d_fourier_x_legacy=model_section.get(
+                "d_fourier_x_legacy", cls.d_fourier_x_legacy
+            ),
+            d_fourier_y_legacy=model_section.get(
+                "d_fourier_y_legacy", cls.d_fourier_y_legacy
             ),
             batch_size=training_section.get("batch_size", cls.batch_size),
             learning_rate=training_section.get("learning_rate", cls.learning_rate),

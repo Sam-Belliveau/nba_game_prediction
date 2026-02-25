@@ -19,10 +19,13 @@ if str(TRANSFORMER_DIR) not in sys.path:
     sys.path.insert(0, str(TRANSFORMER_DIR))
 
 from config import TransformerConfig, resolve_device
-from fourier_features import KaiserFourierEmbedding
+from fourier_features import (
+    KaiserFourierEmbedding,
+    KaiserFourierFeature,
+    ContinuousFourierEncoder,
+)
 from embeddings import (
     ActionEmbedding,
-    ContinuousFeatureProjection,
     IsFieldGoalEmbedding,
     LocationEmbedding,
     PeriodEmbedding,
@@ -56,7 +59,11 @@ TEST_CONFIG = TransformerConfig(
     num_locations=4,
     num_periods=8,
     num_is_field_goal=3,
-    num_continuous_features=5,
+    d_fourier_score_diff=8,
+    d_fourier_points_total=8,
+    d_fourier_shot_distance=6,
+    d_fourier_x_legacy=6,
+    d_fourier_y_legacy=6,
     device_str="cpu",
 )
 
@@ -88,7 +95,7 @@ def sample_batch() -> dict[str, torch.Tensor]:
 
 
 # =====================================================================
-# Fourier Features
+# Fourier Features — KaiserFourierEmbedding (game clock)
 # =====================================================================
 
 
@@ -189,6 +196,125 @@ class TestKaiserFourierEmbedding:
 
 
 # =====================================================================
+# KaiserFourierFeature (general-purpose)
+# =====================================================================
+
+
+class TestKaiserFourierFeature:
+    def test_output_shape(self) -> None:
+        feat = KaiserFourierFeature(d_out=12, scale=50.0)
+        x = torch.randn(BATCH_SIZE, SEQ_LEN)
+        output = feat(x)
+        assert output.shape == (BATCH_SIZE, SEQ_LEN, 12)
+
+    def test_d_out_must_be_even(self) -> None:
+        with pytest.raises(AssertionError):
+            KaiserFourierFeature(d_out=7, scale=1.0)
+
+    def test_different_values_produce_different_embeddings(self) -> None:
+        feat = KaiserFourierFeature(d_out=12, scale=50.0)
+        a = torch.tensor([[5.0, 10.0]])
+        b = torch.tensor([[30.0, 45.0]])
+        emb_a = feat(a)
+        emb_b = feat(b)
+        assert not torch.allclose(emb_a, emb_b)
+
+    def test_negative_values_produce_valid_embeddings(self) -> None:
+        """Negative values should produce finite, non-zero embeddings."""
+        feat = KaiserFourierFeature(d_out=12, scale=50.0)
+        neg = torch.tensor([[-10.0, -25.0, -50.0]])
+        output = feat(neg)
+        assert torch.isfinite(output).all()
+        assert output.abs().sum() > 0  # not all zeros
+
+    def test_negative_differs_from_positive(self) -> None:
+        """Sign matters — -5 and +5 should produce different embeddings."""
+        feat = KaiserFourierFeature(d_out=12, scale=50.0)
+        pos = feat(torch.tensor([[5.0]]))
+        neg = feat(torch.tensor([[-5.0]]))
+        assert not torch.allclose(pos, neg)
+
+    def test_deterministic(self) -> None:
+        feat = KaiserFourierFeature(d_out=12, scale=50.0)
+        x = torch.tensor([[15.0, -3.0]])
+        out1 = feat(x)
+        out2 = feat(x)
+        assert torch.allclose(out1, out2)
+
+    def test_nearby_values_more_similar(self) -> None:
+        """Values closer together should have higher cosine similarity."""
+        feat = KaiserFourierFeature(d_out=32, scale=50.0)
+        base = feat(torch.tensor([[10.0]]))
+        close = feat(torch.tensor([[11.0]]))
+        far = feat(torch.tensor([[40.0]]))
+
+        sim_close = torch.nn.functional.cosine_similarity(
+            base.flatten(), close.flatten(), dim=0
+        )
+        sim_far = torch.nn.functional.cosine_similarity(
+            base.flatten(), far.flatten(), dim=0
+        )
+        assert sim_close > sim_far
+
+
+# =====================================================================
+# ContinuousFourierEncoder
+# =====================================================================
+
+
+class TestContinuousFourierEncoder:
+    def test_output_shape(self) -> None:
+        encoder = ContinuousFourierEncoder(
+            d_score_diff=8,
+            d_points_total=8,
+            d_shot_distance=6,
+            d_x_legacy=6,
+            d_y_legacy=6,
+        )
+        output = encoder(
+            score_diff=torch.randn(BATCH_SIZE, SEQ_LEN),
+            points_total=torch.rand(BATCH_SIZE, SEQ_LEN) * 100,
+            shot_distance=torch.rand(BATCH_SIZE, SEQ_LEN) * 30,
+            x_legacy=torch.randn(BATCH_SIZE, SEQ_LEN) * 100,
+            y_legacy=torch.randn(BATCH_SIZE, SEQ_LEN) * 100,
+        )
+        assert output.shape == (BATCH_SIZE, SEQ_LEN, 34)  # 8+8+6+6+6
+
+    def test_total_d(self) -> None:
+        encoder = ContinuousFourierEncoder(
+            d_score_diff=8,
+            d_points_total=8,
+            d_shot_distance=6,
+            d_x_legacy=6,
+            d_y_legacy=6,
+        )
+        assert encoder.total_d == 34
+
+    def test_encode_single(self) -> None:
+        encoder = ContinuousFourierEncoder(
+            d_score_diff=8,
+            d_points_total=8,
+            d_shot_distance=6,
+            d_x_legacy=6,
+            d_y_legacy=6,
+        )
+        x = torch.randn(BATCH_SIZE, SEQ_LEN)
+        output = encoder.encode_single(x, "score_diff")
+        assert output.shape == (BATCH_SIZE, SEQ_LEN, 8)
+
+    def test_get_feature_dim(self) -> None:
+        encoder = ContinuousFourierEncoder(
+            d_score_diff=8,
+            d_points_total=8,
+            d_shot_distance=6,
+            d_x_legacy=6,
+            d_y_legacy=6,
+        )
+        assert encoder.get_feature_dim("score_diff") == 8
+        assert encoder.get_feature_dim("x_legacy") == 6
+
+
+# =====================================================================
 # Embeddings
 # =====================================================================
 
@@ -230,11 +356,6 @@ class TestEmbeddings:
         emb = LocationEmbedding(num_locations=4, d_model=64)
         ids = torch.randint(0, 3, (BATCH_SIZE, SEQ_LEN))
         assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
-
-    def test_continuous_projection_shape(self) -> None:
-        proj = ContinuousFeatureProjection(num_features=5, d_model=64)
-        features = torch.randn(BATCH_SIZE, SEQ_LEN, 5)
-        assert proj(features).shape == (BATCH_SIZE, SEQ_LEN, 64)
 
 
 # =====================================================================
@@ -342,8 +463,37 @@ class TestCausalNBATransformer:
             TEST_CONFIG.num_shot_values,
         )
 
-        # Continuous head
-        assert outputs["pred_continuous"].shape == (BATCH_SIZE, SEQ_LEN, 6)
+        # Continuous heads (Fourier embedding space)
+        assert outputs["pred_game_clock"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_fourier,
+        )
+        assert outputs["pred_score_diff"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_fourier_score_diff,
+        )
+        assert outputs["pred_points_total"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_fourier_points_total,
+        )
+        assert outputs["pred_shot_distance"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_fourier_shot_distance,
+        )
+        assert outputs["pred_x_legacy"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_fourier_x_legacy,
+        )
+        assert outputs["pred_y_legacy"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_fourier_y_legacy,
+        )
 
         # Hidden states
         assert outputs["hidden_states"].shape == (
@@ -364,7 +514,19 @@ class TestCausalNBATransformer:
             logits.reshape(-1, logits.size(-1)),
             targets.reshape(-1),
         )
-        loss.backward()
+
+        # Also test cosine loss on a continuous head
+        pred_emb = outputs["pred_score_diff"]
+        with torch.no_grad():
+            target_emb = model.continuous_fourier.encode_single(
+                sample_batch["score_diff"], "score_diff"
+            )
+        cos_loss = (
+            1.0
+            - torch.nn.functional.cosine_similarity(pred_emb, target_emb, dim=-1).mean()
+        )
+        total_loss = loss + cos_loss
+        total_loss.backward()
 
         # Verify gradients exist
         has_grad = any(
@@ -383,7 +545,7 @@ class TestCausalNBATransformer:
 
         assert torch.allclose(out1["logits_action"], out2["logits_action"], atol=1e-6)
         assert torch.allclose(
-            out1["pred_continuous"], out2["pred_continuous"], atol=1e-6
+            out1["pred_score_diff"], out2["pred_score_diff"], atol=1e-6
         )
 
     def test_logits_are_finite(self, sample_batch: dict[str, torch.Tensor]) -> None:

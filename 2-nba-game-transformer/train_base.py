@@ -15,10 +15,12 @@ import time
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from config import TransformerConfig
 from dataset import NBAGameDataset
+from fourier_features import KaiserFourierEmbedding, ContinuousFourierEncoder
 from model import CausalNBATransformer
 
 logging.basicConfig(
@@ -41,14 +43,15 @@ CATEGORICAL_HEADS = [
     ("logits_shot_value", "target_shot_values", 4),
 ]
 
-# Continuous targets: ordered to match model output columns
-CONTINUOUS_TARGETS = [
-    "target_game_clock",
-    "target_score_diff",
-    "target_x_legacy",
-    "target_y_legacy",
-    "target_shot_distance",
-    "target_points_total",
+# Continuous heads: (pred_key, target_key, encoder_method, importance_weight)
+# Higher weight = more important feature
+CONTINUOUS_HEADS = [
+    ("pred_game_clock", "target_game_clock", "game_clock", 0.5),
+    ("pred_score_diff", "target_score_diff", "score_diff", 1.0),
+    ("pred_points_total", "target_points_total", "points_total", 1.0),
+    ("pred_shot_distance", "target_shot_distance", "shot_distance", 0.3),
+    ("pred_x_legacy", "target_x_legacy", "x_legacy", 0.3),
+    ("pred_y_legacy", "target_y_legacy", "y_legacy", 0.3),
 ]
 
 # Input keys needed from the batch (everything except targets and padding_mask)
@@ -76,8 +79,13 @@ def compute_multi_task_loss(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
     device: torch.device,
+    fourier_encoder: ContinuousFourierEncoder,
+    time_encoder: KaiserFourierEmbedding,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute the weighted multi-task loss.
+
+    Categorical heads use cross-entropy.
+    Continuous heads use cosine similarity against target Fourier embeddings.
 
     Returns:
         total_loss: scalar tensor for backpropagation
@@ -108,38 +116,35 @@ def compute_multi_task_loss(
         else:
             loss_dict[logit_key.replace("logits_", "ce_")] = 0.0
 
-    # --- Continuous losses (MSE) ---
-    pred_continuous = outputs["pred_continuous"]  # (B, T, 6)
+    # --- Continuous losses (cosine similarity in Fourier embedding space) ---
     padding_mask = batch["padding_mask"].to(device)  # (B, T)
     active_mask = ~padding_mask  # True where NOT padded
 
-    for i, target_key in enumerate(CONTINUOUS_TARGETS):
-        target = batch[target_key].to(device)  # (B, T)
-        pred = pred_continuous[:, :, i]  # (B, T)
+    for pred_key, target_key, encoder_name, weight in CONTINUOUS_HEADS:
+        target_raw = batch[target_key].to(device)  # (B, T)
+        pred_emb = outputs[pred_key]  # (B, T, d_fourier_feature)
 
-        # Normalize to ~[0,1] scale to prevent gradient explosion
-        _NORM = {
-            "target_game_clock": 2880.0,
-            "target_score_diff": 50.0,
-            "target_x_legacy": 250.0,
-            "target_y_legacy": 500.0,
-            "target_shot_distance": 50.0,
-            "target_points_total": 50.0,
-        }
-        norm = _NORM.get(target_key, 1.0)
+        # Compute target Fourier embedding (detached — no gradient through target)
+        with torch.no_grad():
+            if encoder_name == "game_clock":
+                target_emb = time_encoder(target_raw)
+            else:
+                target_emb = fourier_encoder.encode_single(target_raw, encoder_name)
 
-        # Mask out padded positions
         if active_mask.any():
-            mse_loss = nn.functional.mse_loss(
-                pred[active_mask] / norm, target[active_mask] / norm
-            )
-        else:
-            mse_loss = torch.tensor(0.0, device=device)
+            # Flatten active positions: (N, D)
+            pred_active = pred_emb[active_mask]
+            target_active = target_emb[active_mask]
 
-        # Scale down continuous losses relative to categorical ones
-        total_loss = total_loss + 0.1 * mse_loss
-        name = target_key.replace("target_", "mse_")
-        loss_dict[name] = mse_loss.item()
+            # Cosine similarity loss: 1 - cos_sim (so 0 = perfect match)
+            cos_sim = F.cosine_similarity(pred_active, target_active, dim=-1)
+            cos_loss = (1.0 - cos_sim).mean()
+        else:
+            cos_loss = torch.tensor(0.0, device=device)
+
+        total_loss = total_loss + weight * cos_loss
+        name = target_key.replace("target_", "cos_")
+        loss_dict[name] = cos_loss.item()
 
     loss_dict["total"] = total_loss.item()
     return total_loss, loss_dict
@@ -152,6 +157,8 @@ def train_one_epoch(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     device: torch.device,
     epoch: int,
+    fourier_encoder: ContinuousFourierEncoder,
+    time_encoder: KaiserFourierEmbedding,
 ) -> float:
     model.train()
     total_loss = 0.0
@@ -164,7 +171,9 @@ def train_one_epoch(
         optimizer.zero_grad()
         outputs = model(**inputs)
 
-        loss, loss_dict = compute_multi_task_loss(outputs, batch, device)
+        loss, loss_dict = compute_multi_task_loss(
+            outputs, batch, device, fourier_encoder, time_encoder
+        )
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -177,13 +186,15 @@ def train_one_epoch(
         if (batch_idx + 1) % 10 == 0:
             ce_action = loss_dict.get("ce_action", 0)
             ce_sub = loss_dict.get("ce_sub_type", 0)
+            cos_score = loss_dict.get("cos_score_diff", 0)
             logger.info(
-                "Epoch %d | Batch %d | Total: %.4f | CE_act: %.4f | CE_sub: %.4f | LR: %.2e",
+                "Epoch %d | Batch %d | Total: %.4f | CE_act: %.4f | CE_sub: %.4f | Cos_score: %.4f | LR: %.2e",
                 epoch,
                 batch_idx + 1,
                 loss_dict["total"],
                 ce_action,
                 ce_sub,
+                cos_score,
                 scheduler.get_last_lr()[0],
             )
 
@@ -243,6 +254,10 @@ def main() -> None:
     total_params = sum(p.numel() for p in model.parameters())
     logger.info("Model parameters: %s", f"{total_params:,}")
 
+    # Fourier encoders for target embedding computation (shared with model)
+    fourier_encoder = model.continuous_fourier
+    time_encoder = model.fourier_embedding
+
     # Optimizer + Scheduler
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -261,7 +276,14 @@ def main() -> None:
     for epoch in range(1, config.epochs + 1):
         epoch_start = time.monotonic()
         avg_loss = train_one_epoch(
-            model, dataloader, optimizer, scheduler, device, epoch
+            model,
+            dataloader,
+            optimizer,
+            scheduler,
+            device,
+            epoch,
+            fourier_encoder,
+            time_encoder,
         )
         epoch_time = time.monotonic() - epoch_start
 

@@ -136,23 +136,3 @@ class IsFieldGoalEmbedding(nn.Module):
     def forward(self, is_fg_ids: torch.Tensor) -> torch.Tensor:
         clamped = is_fg_ids.clamp(0, self.embedding.num_embeddings - 1)
         return self.embedding(clamped)
-
-
-class ContinuousFeatureProjection(nn.Module):
-    """Project multiple continuous scalar features jointly into d_model space.
-
-    Input features: x_legacy, y_legacy, shot_distance, points_total, score_diff
-    """
-
-    def __init__(self, num_features: int, d_model: int) -> None:
-        super().__init__()
-        self.projection = nn.Linear(num_features, d_model)
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            features: (B, T, num_features) float tensor of stacked continuous features
-        Returns:
-            (B, T, d_model)
-        """
-        return self.projection(features)
