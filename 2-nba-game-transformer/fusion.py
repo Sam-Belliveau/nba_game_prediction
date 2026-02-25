@@ -1,4 +1,9 @@
-"""Token fusion layer: combines all embedding streams into a single d_model vector."""
+"""Token fusion layer: combines all embedding streams into a single d_model vector.
+
+Uses additive fusion — all d_model-sized embeddings are summed element-wise,
+then the Fourier time features are projected up to d_model and added in.
+This preserves full capacity of each embedding (no lossy compression).
+"""
 
 from __future__ import annotations
 
@@ -7,7 +12,13 @@ import torch.nn as nn
 
 
 class TokenFusion(nn.Module):
-    """Concatenate heterogeneous embeddings and project to model dimension.
+    """Additive fusion of heterogeneous embedding streams.
+
+    All d_model-sized streams are summed. The Fourier time features
+    (d_fourier) are linearly projected up to d_model first, then added.
+
+    This is the same pattern used by BERT/GPT: token + position + segment
+    embeddings are summed, not concatenated.
 
     Input streams (all shape (B, T, d_model) except fourier):
         - Fourier time features:        (B, T, d_fourier)
@@ -26,12 +37,9 @@ class TokenFusion(nn.Module):
         - Fused token:                  (B, T, d_model)
     """
 
-    NUM_D_MODEL_STREAMS = 10  # all embedding streams except Fourier
-
     def __init__(self, d_fourier: int, d_model: int, dropout: float = 0.1) -> None:
         super().__init__()
-        input_dim = d_fourier + self.NUM_D_MODEL_STREAMS * d_model
-        self.projection = nn.Linear(input_dim, d_model)
+        self.fourier_projection = nn.Linear(d_fourier, d_model)
         self.layer_norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
@@ -49,26 +57,27 @@ class TokenFusion(nn.Module):
         is_field_goal_embedding: torch.Tensor,
         continuous_projection: torch.Tensor,
     ) -> torch.Tensor:
-        """Fuse all embedding streams into a single token representation.
+        """Fuse all embedding streams via element-wise addition.
 
         Returns:
             (B, T, d_model)
         """
-        concatenated = torch.cat(
-            [
-                fourier_features,
-                action_embedding,
-                player_embedding,
-                sub_type_embedding,
-                team_embedding,
-                period_embedding,
-                shot_result_embedding,
-                location_embedding,
-                shot_value_embedding,
-                is_field_goal_embedding,
-                continuous_projection,
-            ],
-            dim=-1,
+        # Project Fourier time features to d_model
+        fourier_proj = self.fourier_projection(fourier_features)
+
+        # Sum all streams
+        fused = (
+            fourier_proj
+            + action_embedding
+            + player_embedding
+            + sub_type_embedding
+            + team_embedding
+            + period_embedding
+            + shot_result_embedding
+            + location_embedding
+            + shot_value_embedding
+            + is_field_goal_embedding
+            + continuous_projection
         )
-        projected = self.projection(concatenated)
-        return self.dropout(self.layer_norm(projected))
+
+        return self.dropout(self.layer_norm(fused))

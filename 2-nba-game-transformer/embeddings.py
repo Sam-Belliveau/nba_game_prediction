@@ -27,25 +27,23 @@ class PlayerEmbedding(nn.Module):
     """Embedding table for player IDs.
 
     Player ID 0 is reserved as a no-player sentinel (e.g. team events).
-    Uses a hash-based index: player_id % num_players to map large NBA
-    player IDs to a compact embedding table.
+    Expects pre-mapped vocab indices from the dataset (no hashing needed).
     """
 
     def __init__(self, num_players: int, d_model: int) -> None:
         super().__init__()
-        self.num_players = num_players + 1  # +1 for padding_idx=0
-        self.embedding = nn.Embedding(self.num_players, d_model, padding_idx=0)
+        # num_players already includes the sentinel slot (index 0)
+        self.num_players = num_players
+        self.embedding = nn.Embedding(num_players, d_model, padding_idx=0)
 
     def forward(self, player_ids: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            player_ids: (B, T) integer tensor of player IDs.
+            player_ids: (B, T) integer tensor of vocab-mapped player indices.
         Returns:
             (B, T, d_model)
         """
-        # Map large NBA player IDs to compact indices, preserving 0 as padding
-        compact = player_ids % self.num_players
-        return self.embedding(compact)
+        return self.embedding(player_ids)
 
 
 class SubTypeEmbedding(nn.Module):

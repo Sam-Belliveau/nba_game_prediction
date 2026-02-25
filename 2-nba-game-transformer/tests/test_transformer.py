@@ -326,9 +326,17 @@ class TestEmbeddings:
         assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
 
     def test_player_embedding_shape(self) -> None:
-        emb = PlayerEmbedding(num_players=100, d_model=64)
-        ids = torch.randint(0, 100, (BATCH_SIZE, SEQ_LEN))
+        # num_players now includes the sentinel (no +1 internally)
+        emb = PlayerEmbedding(num_players=101, d_model=64)
+        ids = torch.randint(0, 101, (BATCH_SIZE, SEQ_LEN))
         assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
+
+    def test_player_embedding_uses_direct_index(self) -> None:
+        """Player IDs should be used as direct indices (no hashing)."""
+        emb = PlayerEmbedding(num_players=101, d_model=64)
+        # Sentinel (0) should produce zeros due to padding_idx
+        sentinel = emb(torch.zeros(1, 1, dtype=torch.long))
+        assert torch.allclose(sentinel, torch.zeros(1, 1, 64))
 
     def test_sub_type_embedding_shape(self) -> None:
         emb = SubTypeEmbedding(num_sub_types=66, d_model=64)
@@ -371,6 +379,16 @@ class TestTokenFusion:
         output = fusion(fourier, *streams)
         assert output.shape == (BATCH_SIZE, SEQ_LEN, 64)
 
+    def test_additive_fusion_is_commutative(self) -> None:
+        """Sum-based fusion should be order-independent (ignoring LayerNorm)."""
+        fusion = TokenFusion(d_fourier=16, d_model=64, dropout=0.0)
+        fourier = torch.randn(BATCH_SIZE, SEQ_LEN, 16)
+        streams = [torch.randn(BATCH_SIZE, SEQ_LEN, 64) for _ in range(10)]
+        out1 = fusion(fourier, *streams)
+        # Reverse the d_model streams — should get same result since it's a sum
+        out2 = fusion(fourier, *reversed(streams))
+        assert torch.allclose(out1, out2, atol=1e-5)
+
 
 # =====================================================================
 # Causal Mask
@@ -384,7 +402,7 @@ class TestCausalMask:
         This ensures position i cannot attend to positions > i.
         """
         model = CausalNBATransformer(TEST_CONFIG)
-        mask = model._generate_causal_mask(5, device=TEST_DEVICE)
+        mask = model._get_causal_mask(5, device=TEST_DEVICE)
 
         # mask[i, j] should be -inf for j > i (future positions)
         for i in range(5):
@@ -397,13 +415,20 @@ class TestCausalMask:
     def test_mask_allows_past_and_present(self) -> None:
         """Positions <= i should be 0 (allowed)."""
         model = CausalNBATransformer(TEST_CONFIG)
-        mask = model._generate_causal_mask(5, device=TEST_DEVICE)
+        mask = model._get_causal_mask(5, device=TEST_DEVICE)
 
         for i in range(5):
             for j in range(i + 1):
                 assert mask[i, j] == 0.0, (
                     f"Past/present mask[{i},{j}] = {mask[i, j]} should be 0"
                 )
+
+    def test_mask_is_cached(self) -> None:
+        """Requesting the same seq_len should return the same object."""
+        model = CausalNBATransformer(TEST_CONFIG)
+        mask1 = model._get_causal_mask(5, device=TEST_DEVICE)
+        mask2 = model._get_causal_mask(5, device=TEST_DEVICE)
+        assert mask1 is mask2  # same object, not a copy
 
 
 # =====================================================================

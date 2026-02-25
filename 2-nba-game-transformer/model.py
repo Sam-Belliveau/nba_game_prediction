@@ -38,6 +38,7 @@ class CausalNBATransformer(nn.Module):
         1. Embed each event as a fused token from multiple streams
            - Categorical features → learned embedding tables
            - Continuous features → Kaiser-Fourier encoding → linear projection
+           - Ordinal position → learned positional embedding
         2. Pass through a stack of TransformerEncoderLayers with causal mask
         3. Project hidden states to next-step predictions for ALL features
 
@@ -108,6 +109,11 @@ class CausalNBATransformer(nn.Module):
             d_model=config.d_model,
         )
 
+        # ---- Learned positional embedding (ordinal sequence position) ----
+        self.position_embedding = nn.Embedding(
+            config.max_sequence_length, config.d_model
+        )
+
         # ---- Continuous features: per-feature Kaiser-Fourier encoding ----
         self.continuous_fourier = ContinuousFourierEncoder(
             d_score_diff=config.d_fourier_score_diff,
@@ -145,6 +151,9 @@ class CausalNBATransformer(nn.Module):
             enable_nested_tensor=False,
         )
 
+        # ---- Pre-head dropout (aggressive overfitting prevention) ----
+        self.head_dropout = nn.Dropout(config.dropout)
+
         # ---- Output heads (categorical) ----
         self.head_action = nn.Linear(config.d_model, config.num_action_categories)
         self.head_sub_type = nn.Linear(config.d_model, config.num_sub_types)
@@ -168,17 +177,23 @@ class CausalNBATransformer(nn.Module):
         self.head_x_legacy = nn.Linear(config.d_model, config.d_fourier_x_legacy)
         self.head_y_legacy = nn.Linear(config.d_model, config.d_fourier_y_legacy)
 
-    def _generate_causal_mask(
+        # ---- Causal mask cache ----
+        self._cached_causal_mask: torch.Tensor | None = None
+        self._cached_mask_len: int = -1
+
+    def _get_causal_mask(
         self, sequence_length: int, device: torch.device
     ) -> torch.Tensor:
-        """Create an upper-triangular causal mask.
-
-        Returns a (T, T) boolean mask where True means "block this position".
-        Position i can attend to positions 0..i but not i+1..T-1.
-        """
-        return nn.Transformer.generate_square_subsequent_mask(
-            sequence_length, device=device
-        )
+        """Get the causal mask, using a cache when possible."""
+        if self._cached_mask_len != sequence_length or (
+            self._cached_causal_mask is not None
+            and self._cached_causal_mask.device != device
+        ):
+            self._cached_causal_mask = nn.Transformer.generate_square_subsequent_mask(
+                sequence_length, device=device
+            )
+            self._cached_mask_len = sequence_length
+        return self._cached_causal_mask
 
     def forward(
         self,
@@ -205,7 +220,7 @@ class CausalNBATransformer(nn.Module):
         Args:
             game_clock:       (B, T) float — cumulative game seconds
             action_ids:       (B, T) long  — ActionCategory indices
-            player_ids:       (B, T) long  — player ID indices
+            player_ids:       (B, T) long  — player ID indices (vocab-mapped)
             score_diff:       (B, T) float — home minus away score
             period_ids:       (B, T) long  — period number
             sub_type_ids:     (B, T) long  — SubTypeCategory indices
@@ -230,6 +245,8 @@ class CausalNBATransformer(nn.Module):
                 'pred_shot_distance', 'pred_x_legacy', 'pred_y_legacy',
                 'hidden_states'
         """
+        B, T = game_clock.shape
+
         # ---- Embed each stream ----
         fourier = self.fourier_embedding(game_clock)
         action_emb = self.action_embedding(action_ids)
@@ -252,7 +269,7 @@ class CausalNBATransformer(nn.Module):
         )
         continuous_emb = self.continuous_projection(continuous_fourier)
 
-        # ---- Fuse into token sequence ----
+        # ---- Fuse into token sequence (additive) ----
         tokens = self.token_fusion(
             fourier,
             action_emb,
@@ -267,9 +284,12 @@ class CausalNBATransformer(nn.Module):
             continuous_emb,
         )
 
+        # ---- Add learned positional embedding ----
+        positions = torch.arange(T, device=tokens.device)
+        tokens = tokens + self.position_embedding(positions)
+
         # ---- Causal mask ----
-        seq_len = tokens.size(1)
-        causal_mask = self._generate_causal_mask(seq_len, device=tokens.device)
+        causal_mask = self._get_causal_mask(T, device=tokens.device)
 
         # ---- Transformer encoder ----
         hidden_states = self.transformer_encoder(
@@ -278,24 +298,27 @@ class CausalNBATransformer(nn.Module):
             src_key_padding_mask=padding_mask,
         )
 
+        # ---- Apply dropout before heads ----
+        h = self.head_dropout(hidden_states)
+
         # ---- Output heads ----
         return {
             # Categorical
-            "logits_action": self.head_action(hidden_states),
-            "logits_sub_type": self.head_sub_type(hidden_states),
-            "logits_player": self.head_player(hidden_states),
-            "logits_team": self.head_team(hidden_states),
-            "logits_period": self.head_period(hidden_states),
-            "logits_shot_result": self.head_shot_result(hidden_states),
-            "logits_location": self.head_location(hidden_states),
-            "logits_is_field_goal": self.head_is_field_goal(hidden_states),
-            "logits_shot_value": self.head_shot_value(hidden_states),
+            "logits_action": self.head_action(h),
+            "logits_sub_type": self.head_sub_type(h),
+            "logits_player": self.head_player(h),
+            "logits_team": self.head_team(h),
+            "logits_period": self.head_period(h),
+            "logits_shot_result": self.head_shot_result(h),
+            "logits_location": self.head_location(h),
+            "logits_is_field_goal": self.head_is_field_goal(h),
+            "logits_shot_value": self.head_shot_value(h),
             # Continuous (Fourier embedding space predictions)
-            "pred_game_clock": self.head_game_clock(hidden_states),
-            "pred_score_diff": self.head_score_diff(hidden_states),
-            "pred_points_total": self.head_points_total(hidden_states),
-            "pred_shot_distance": self.head_shot_distance(hidden_states),
-            "pred_x_legacy": self.head_x_legacy(hidden_states),
-            "pred_y_legacy": self.head_y_legacy(hidden_states),
+            "pred_game_clock": self.head_game_clock(h),
+            "pred_score_diff": self.head_score_diff(h),
+            "pred_points_total": self.head_points_total(h),
+            "pred_shot_distance": self.head_shot_distance(h),
+            "pred_x_legacy": self.head_x_legacy(h),
+            "pred_y_legacy": self.head_y_legacy(h),
             "hidden_states": hidden_states,
         }
