@@ -29,9 +29,19 @@ training:
   batch_size: 32
   learning_rate: 0.0003
   weight_decay: 0.01
+  loss_ema_decay: 0.99
   epochs: 50
   device: "auto" # auto -> mps if available, else cpu
   checkpoint_dir: "checkpoints"
+  loss_weights:
+    cos_clock: 1.0
+    cos_score: 1.0
+    cos_pts: 2.0
+    ce_action: 0.5
+    ce_player: 0.1
+    ce_team: 0.5
+    ce_sub_type: 0.05
+    ce_period: 0.1
 
 heads:
   pmf_bins: 100

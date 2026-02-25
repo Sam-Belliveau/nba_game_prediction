@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import pathlib
 import re
 import sys
@@ -124,13 +125,18 @@ def compute_multi_task_loss(
     device: torch.device,
     loss_ema: dict[str, float],
     ema_decay: float,
+    loss_weights: dict[str, float],
     log_this_step: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float] | None]:
-    """Compute the EMA-normalised multi-task loss.
+    """Compute the weighted, EMA-normalised multi-task loss (exp-space).
 
-    Each task's raw loss is divided by its exponential moving average,
-    so every task contributes roughly 1.0 to the total regardless of
-    its natural scale.  The EMA dict is updated in-place.
+    Normalisation works in exp-space to produce an upper-bound scale:
+        exp(loss) → EMA → ln(EMA)
+    By Jensen's inequality, ln(EMA(exp(loss))) ≥ EMA(loss), so the
+    normaliser tracks the upper envelope rather than the mean, preventing
+    over-scaling of noisy or spiky losses.
+
+    Each task is then weighted by its config-specified importance weight.
 
     Returns:
         total_loss: scalar tensor for backpropagation
@@ -187,18 +193,29 @@ def compute_multi_task_loss(
         )
         raw_losses.append((name, ce_loss))
 
-    # ---- EMA-normalise and sum ----
+    # ---- Exp-space EMA normalise + weight and sum ----
     weighted_parts: list[torch.Tensor] = []
     for name, raw in raw_losses:
         val = raw.detach().item()
-        # Update EMA (first step seeds with the raw value)
+        exp_val = math.exp(val) if math.isfinite(val) else None
+
+        # Update EMA in exp-space (seed on first step)
         if name not in loss_ema:
-            loss_ema[name] = val
+            if exp_val is not None and math.isfinite(exp_val):
+                loss_ema[name] = exp_val
         else:
-            loss_ema[name] = ema_decay * loss_ema[name] + (1 - ema_decay) * val
-        # Normalise: divide by EMA so each task ≈ 1.0
-        scale = max(loss_ema[name], 1e-8)
-        weighted_parts.append(raw / scale)
+            if exp_val is not None and math.isfinite(exp_val):
+                loss_ema[name] = ema_decay * loss_ema[name] + (1 - ema_decay) * exp_val
+
+        # Convert back: ln(EMA_exp) gives upper-bound scale
+        ema_exp = loss_ema.get(name)
+        if ema_exp is not None and ema_exp > 0:
+            scale = max(math.log(ema_exp), 1e-8)
+        else:
+            scale = max(val, 1e-8)
+
+        weight = loss_weights.get(name, 1.0)
+        weighted_parts.append(weight * raw / scale)
         if loss_dict is not None:
             loss_dict[name] = val
 
@@ -218,6 +235,7 @@ def train_one_epoch(
     epoch: int,
     loss_ema: dict[str, float],
     ema_decay: float,
+    loss_weights: dict[str, float],
     log_interval: int = 10,
 ) -> float:
     model.train()
@@ -238,6 +256,7 @@ def train_one_epoch(
             device,
             loss_ema,
             ema_decay,
+            loss_weights,
             log_this_step=log_this_step,
         )
 
@@ -264,12 +283,13 @@ def train_one_epoch(
             ce = " | ".join(
                 f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
             )
-            ema_cos = " | ".join(
-                f"{k}={loss_ema[k]:.4f}" for k in TASK_NAMES if k.startswith("cos_")
-            )
-            ema_ce = " | ".join(
-                f"{k}={loss_ema[k]:.4f}" for k in TASK_NAMES if k.startswith("ce_")
-            )
+
+            def _ln_ema(k: str) -> str:
+                v = loss_ema.get(k)
+                return f"{k}={math.log(v):.4f}" if v and v > 0 else f"{k}=n/a"
+
+            ema_cos = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("cos_"))
+            ema_ce = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("ce_"))
             logger.info("     cos: %s", cos)
             logger.info(" ema cos: %s", ema_cos)
             logger.info("      ce: %s", ce)
@@ -286,6 +306,7 @@ def evaluate(
     device: torch.device,
     loss_ema: dict[str, float],
     ema_decay: float,
+    loss_weights: dict[str, float],
 ) -> float:
     """Run a no-grad forward pass over the validation set and return avg loss."""
     model.eval()
@@ -304,6 +325,7 @@ def evaluate(
             device,
             val_ema,
             ema_decay,
+            loss_weights,
             log_this_step=False,
         )
         running_loss += loss.detach()
@@ -498,6 +520,7 @@ def main() -> None:
             epoch,
             loss_ema,
             config.loss_ema_decay,
+            config.loss_weights,
         )
         epoch_time = time.monotonic() - epoch_start
 
@@ -508,6 +531,7 @@ def main() -> None:
             device,
             loss_ema,
             config.loss_ema_decay,
+            config.loss_weights,
         )
 
         logger.info(

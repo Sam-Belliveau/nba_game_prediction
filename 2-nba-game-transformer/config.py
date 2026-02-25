@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import pathlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 import yaml
+
+# Default per-task loss weights
+_DEFAULT_LOSS_WEIGHTS: dict[str, float] = {
+    "cos_clock": 1.0,
+    "cos_score": 1.0,
+    "cos_pts": 2.0,
+    "ce_action": 0.5,
+    "ce_player": 0.1,
+    "ce_team": 0.5,
+    "ce_sub_type": 0.05,
+    "ce_period": 0.1,
+}
 
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -21,7 +34,7 @@ def resolve_device(device_str: str) -> torch.device:
     return torch.device(device_str)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class TransformerConfig:
     """All hyperparameters for the Continuous-Time Transformer.
 
@@ -59,6 +72,9 @@ class TransformerConfig:
     learning_rate: float = 3e-4
     weight_decay: float = 0.01
     loss_ema_decay: float = 0.99
+    loss_weights: dict[str, float] = field(
+        default_factory=lambda: dict(_DEFAULT_LOSS_WEIGHTS)
+    )
     epochs: int = 50
     device_str: str = "auto"
     checkpoint_dir: str = "checkpoints"
@@ -104,13 +120,15 @@ class TransformerConfig:
         training_section = raw.get("training", {})
         data_section = raw.get("data", {})
 
-        # With slots=True, cls.<attr> returns a member_descriptor instead of
-        # the default value.  Pull actual defaults from __dataclass_fields__.
-        defaults = {
-            f.name: f.default
-            for f in cls.__dataclass_fields__.values()
-            if f.default is not f.default_factory  # type: ignore[attr-defined]
-        }
+        # Pull actual defaults from __dataclass_fields__.
+        import dataclasses as _dc
+
+        defaults: dict[str, Any] = {}
+        for f in cls.__dataclass_fields__.values():
+            if f.default is not _dc.MISSING:
+                defaults[f.name] = f.default
+            elif f.default_factory is not _dc.MISSING:  # type: ignore[attr-defined]
+                defaults[f.name] = f.default_factory()  # type: ignore[attr-defined]
 
         def _m(key: str) -> object:
             return model_section.get(key, defaults[key])
@@ -144,6 +162,10 @@ class TransformerConfig:
             learning_rate=_t("learning_rate"),
             weight_decay=_t("weight_decay"),
             loss_ema_decay=_t("loss_ema_decay"),
+            loss_weights={
+                **defaults["loss_weights"],
+                **training_section.get("loss_weights", {}),
+            },
             epochs=_t("epochs"),
             device_str=_t("device_str", yaml_key="device"),
             checkpoint_dir=_t("checkpoint_dir"),

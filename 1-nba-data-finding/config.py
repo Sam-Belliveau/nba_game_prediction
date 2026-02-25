@@ -19,6 +19,7 @@ class ETLConfig:
     request_delay_seconds: float = 1.0
     max_retries: int = 5
     backoff_base_seconds: float = 2.0
+    max_backoff_seconds: float = 600.0
 
     @property
     def resolved_cache_db_path(self) -> pathlib.Path:
@@ -42,5 +43,8 @@ class ETLConfig:
             max_retries=data_section.get("max_retries", cls.max_retries),
             backoff_base_seconds=data_section.get(
                 "backoff_base_seconds", cls.backoff_base_seconds
+            ),
+            max_backoff_seconds=data_section.get(
+                "max_backoff_seconds", cls.max_backoff_seconds
             ),
         )

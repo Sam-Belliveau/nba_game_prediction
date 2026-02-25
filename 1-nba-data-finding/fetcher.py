@@ -8,7 +8,6 @@ from typing import Any
 
 import pandas as pd
 from nba_api.stats.endpoints import LeagueGameFinder, PlayByPlayV3
-from nba_api.stats.library.parameters import SeasonTypeAllStar
 
 from rate_limiter import RateLimiter
 
@@ -27,10 +26,14 @@ class NBAFetcher:
         rate_limiter: RateLimiter,
         max_retries: int = 5,
         backoff_base_seconds: float = 2.0,
+        infinite_patience: bool = False,
+        max_backoff_seconds: float = 600.0,
     ) -> None:
         self._rate_limiter = rate_limiter
         self._max_retries = max_retries
         self._backoff_base = backoff_base_seconds
+        self._infinite_patience = infinite_patience
+        self._max_backoff = max_backoff_seconds
 
     # ------------------------------------------------------------------
     # Public API
@@ -94,26 +97,44 @@ class NBAFetcher:
     def _call_with_retry(self, api_call: Any) -> pd.DataFrame:
         """Execute an API call with rate limiting and exponential backoff.
 
-        Retries on any exception (HTTP 429, connection errors, timeouts) up
-        to max_retries times with exponentially increasing delay.
+        In normal mode, retries up to max_retries times.
+        In infinite_patience mode, never gives up — keeps doubling the
+        wait time (capped at max_backoff_seconds) until the API responds.
         """
-        for attempt in range(self._max_retries + 1):
+        attempt = 0
+        while True:
             self._rate_limiter.wait()
             try:
                 return api_call()
             except Exception as exc:
-                if attempt == self._max_retries:
+                attempt += 1
+
+                if self._infinite_patience:
+                    backoff = min(
+                        self._backoff_base * (2**attempt),
+                        self._max_backoff,
+                    )
+                    logger.warning(
+                        "API call failed (attempt %d, patience mode): %s. "
+                        "Retrying in %.0fs...",
+                        attempt,
+                        exc,
+                        backoff,
+                    )
+                    time.sleep(backoff)
+                    continue
+
+                # Normal mode: give up after max_retries
+                if attempt > self._max_retries:
                     raise FetchError(
                         f"API call failed after {self._max_retries + 1} attempts"
                     ) from exc
-                backoff = self._backoff_base ** (attempt + 1)
+                backoff = self._backoff_base**attempt
                 logger.warning(
                     "API call failed (attempt %d/%d): %s. Retrying in %.1fs",
-                    attempt + 1,
+                    attempt,
                     self._max_retries + 1,
                     exc,
                     backoff,
                 )
                 time.sleep(backoff)
-
-        raise FetchError("Unreachable: retry loop exhausted without return or raise")
