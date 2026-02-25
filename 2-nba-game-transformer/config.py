@@ -12,13 +12,13 @@ import yaml
 # Default per-task loss weights
 _DEFAULT_LOSS_WEIGHTS: dict[str, float] = {
     "cos_clock": 1.0,
-    "cos_score": 1.0,
-    "cos_pts": 2.0,
-    "ce_action": 0.5,
-    "ce_player": 0.1,
-    "ce_team": 0.5,
-    "ce_sub_type": 0.05,
-    "ce_period": 0.1,
+    "cos_pts_diff": 3.0,
+    "cos_pts": 2.5,
+    "ce_action": 1.5,
+    "ce_player": 0.3,
+    "ce_team": 1.0,
+    "ce_sub_type": 0.1,
+    "ce_period": 0.05,
 }
 
 
@@ -41,15 +41,15 @@ class TransformerConfig:
     d_model is inferred as the sum of all per-stream embedding dimensions.
     """
 
-    # Per-stream embedding dimensions (concatenated to form d_model)
-    d_time_dims: int = 256
-    d_score_diff_dims: int = 128
-    d_points_total_dims: int = 128
-    d_action_dims: int = 64
-    d_player_dims: int = 128
+    # Per-stream embedding dimensions (concatenated to form d_model = 1024)
+    d_time_dims: int = 192
+    d_score_diff_dims: int = 256
+    d_points_total_dims: int = 192
+    d_action_dims: int = 96
+    d_player_dims: int = 160
     d_team_dims: int = 64
-    d_sub_type_dims: int = 16
-    d_period_dims: int = 16
+    d_sub_type_dims: int = 32
+    d_period_dims: int = 32
 
     # Architecture
     n_heads: int = 8

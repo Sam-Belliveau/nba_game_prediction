@@ -108,7 +108,7 @@ def precompute_target_embeddings(
 
 TASK_NAMES = [
     "cos_clock",
-    "cos_score",
+    "cos_pts_diff",
     "cos_pts",
     "ce_action",
     "ce_player",
@@ -152,7 +152,7 @@ def compute_multi_task_loss(
     # ---- Sinusoidal stream losses (cosine similarity) ----
     sinusoidal_streams = [
         ("cos_clock", "target_game_clock_emb", model.slice_time),
-        ("cos_score", "target_score_diff_emb", model.slice_score_diff),
+        ("cos_pts_diff", "target_score_diff_emb", model.slice_score_diff),
         ("cos_pts", "target_points_total_emb", model.slice_points_total),
     ]
 

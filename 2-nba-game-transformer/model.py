@@ -20,13 +20,24 @@ import torch.nn as nn
 
 from config import TransformerConfig
 from fourier_features import SinusoidalEncoding
-from embeddings import (
-    ActionEmbedding,
-    PeriodEmbedding,
-    PlayerEmbedding,
-    SubTypeEmbedding,
-    TeamEmbedding,
-)
+
+
+class PeriodEmbedding(nn.Module):
+    """Right-sized embedding for period numbers (1-7+, 0 = padding).
+
+    Uses a small embedding (d_embed) projected up to d_model, since
+    period has only 8 values and doesn't need full d_model capacity.
+    """
+
+    def __init__(self, num_periods: int, d_model: int, d_embed: int = 32) -> None:
+        super().__init__()
+        self.num_periods = num_periods
+        self.embedding = nn.Embedding(num_periods, d_embed, padding_idx=0)
+        self.projection = nn.Linear(d_embed, d_model)
+
+    def forward(self, period_ids: torch.Tensor) -> torch.Tensor:
+        clamped = period_ids.clamp(0, self.num_periods - 1)
+        return self.projection(self.embedding(clamped))
 
 
 class CausalNBATransformer(nn.Module):

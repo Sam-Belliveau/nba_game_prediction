@@ -23,14 +23,7 @@ if str(TRANSFORMER_DIR) not in sys.path:
 
 from config import TransformerConfig, resolve_device
 from fourier_features import SinusoidalEncoding
-from embeddings import (
-    ActionEmbedding,
-    PeriodEmbedding,
-    PlayerEmbedding,
-    SubTypeEmbedding,
-    TeamEmbedding,
-)
-from model import CausalNBATransformer
+from model import CausalNBATransformer, PeriodEmbedding
 
 
 # Use CPU for deterministic, fast testing
@@ -38,15 +31,15 @@ TEST_DEVICE = torch.device("cpu")
 
 TEST_CONFIG = TransformerConfig(
     d_time_dims=32,
-    d_score_diff_dims=16,
-    d_points_total_dims=16,
+    d_score_diff_dims=32,
+    d_points_total_dims=24,
     d_action_dims=16,
-    d_player_dims=32,
+    d_player_dims=24,
     d_team_dims=16,
     d_sub_type_dims=8,
     d_period_dims=8,
-    # d_model inferred = 32+16+16+16+32+16+8+8 = 144
-    n_heads=8,  # 144 / 8 = 18 per head ✓
+    # d_model inferred = 32+32+24+16+24+16+8+8 = 160
+    n_heads=8,  # 160 / 8 = 20 per head ✓
     n_layers=2,
     dropout=0.0,
     max_sequence_length=20,
@@ -125,37 +118,6 @@ class TestSinusoidalEncoding:
 
 
 class TestEmbeddings:
-    def test_action_embedding_shape(self) -> None:
-        emb = ActionEmbedding(num_categories=32, d_model=64)
-        ids = torch.randint(0, 30, (BATCH_SIZE, SEQ_LEN))
-        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
-
-    def test_player_embedding_shape(self) -> None:
-        emb = PlayerEmbedding(num_players=101, d_model=64)
-        ids = torch.randint(0, 101, (BATCH_SIZE, SEQ_LEN))
-        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
-
-    def test_player_embedding_uses_direct_index(self) -> None:
-        emb = PlayerEmbedding(num_players=101, d_model=64)
-        sentinel = emb(torch.zeros(1, 1, dtype=torch.long))
-        assert torch.allclose(sentinel, torch.zeros(1, 1, 64))
-
-    def test_sub_type_embedding_shape(self) -> None:
-        emb = SubTypeEmbedding(num_sub_types=66, d_model=64)
-        ids = torch.randint(0, 64, (BATCH_SIZE, SEQ_LEN))
-        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
-
-    def test_team_embedding_shape(self) -> None:
-        emb = TeamEmbedding(num_teams=40, d_model=64)
-        ids = torch.randint(0, 40, (BATCH_SIZE, SEQ_LEN))
-        out = emb(ids)
-        assert out.shape == (BATCH_SIZE, SEQ_LEN, 64)
-
-    def test_team_embedding_sentinel_is_zero(self) -> None:
-        emb = TeamEmbedding(num_teams=40, d_model=64)
-        sentinel = emb(torch.zeros(1, 1, dtype=torch.long))
-        assert torch.allclose(sentinel, torch.zeros(1, 1, 64))
-
     def test_period_embedding_shape(self) -> None:
         emb = PeriodEmbedding(num_periods=8, d_model=64, d_embed=16)
         ids = torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN))
