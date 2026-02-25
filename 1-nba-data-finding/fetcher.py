@@ -28,12 +28,14 @@ class NBAFetcher:
         backoff_base_seconds: float = 2.0,
         infinite_patience: bool = False,
         max_backoff_seconds: float = 600.0,
+        request_timeout: int = 30,
     ) -> None:
         self._rate_limiter = rate_limiter
         self._max_retries = max_retries
         self._backoff_base = backoff_base_seconds
         self._infinite_patience = infinite_patience
         self._max_backoff = max_backoff_seconds
+        self._timeout = request_timeout
 
     # ------------------------------------------------------------------
     # Public API
@@ -54,6 +56,7 @@ class NBAFetcher:
                 season_nullable=season,
                 season_type_nullable="Regular Season",
                 league_id_nullable="00",
+                timeout=self._timeout,
             ).get_data_frames()[0]
         )
         game_ids = sorted(df["GAME_ID"].unique().tolist())
@@ -71,7 +74,10 @@ class NBAFetcher:
         """
         logger.debug("Fetching play-by-play for game %s", game_id)
         df = self._call_with_retry(
-            lambda: PlayByPlayV3(game_id=game_id).get_data_frames()[0]
+            lambda: PlayByPlayV3(
+                game_id=game_id,
+                timeout=self._timeout,
+            ).get_data_frames()[0]
         )
         return df
 
@@ -86,6 +92,7 @@ class NBAFetcher:
                 season_nullable=season,
                 season_type_nullable="Regular Season",
                 league_id_nullable="00",
+                timeout=self._timeout,
             ).get_data_frames()[0]
         )
         return df
