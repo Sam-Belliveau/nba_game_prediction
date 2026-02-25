@@ -96,51 +96,50 @@ class TransformerConfig:
         training_section = raw.get("training", {})
         data_section = raw.get("data", {})
 
+        # With slots=True, cls.<attr> returns a member_descriptor instead of
+        # the default value.  Pull actual defaults from __dataclass_fields__.
+        defaults = {
+            f.name: f.default
+            for f in cls.__dataclass_fields__.values()
+            if f.default is not f.default_factory  # type: ignore[attr-defined]
+        }
+
+        def _m(key: str) -> object:
+            return model_section.get(key, defaults[key])
+
+        def _t(key: str, *, yaml_key: str | None = None) -> object:
+            return training_section.get(yaml_key or key, defaults[key])
+
+        def _d(key: str) -> object:
+            return data_section.get(key, defaults[key])
+
         return cls(
-            d_model=model_section.get("d_model", cls.d_model),
-            n_heads=model_section.get("n_heads", cls.n_heads),
-            n_layers=model_section.get("n_layers", cls.n_layers),
-            d_fourier=model_section.get("d_fourier", cls.d_fourier),
-            kaiser_beta=model_section.get("kaiser_beta", cls.kaiser_beta),
-            dropout=model_section.get("dropout", cls.dropout),
-            max_sequence_length=model_section.get(
-                "max_sequence_length", cls.max_sequence_length
-            ),
-            num_action_categories=model_section.get(
-                "num_action_categories", cls.num_action_categories
-            ),
-            num_players=model_section.get("num_players", cls.num_players),
-            num_sub_types=model_section.get("num_sub_types", cls.num_sub_types),
-            num_teams=model_section.get("num_teams", cls.num_teams),
-            num_shot_results=model_section.get(
-                "num_shot_results", cls.num_shot_results
-            ),
-            num_shot_values=model_section.get("num_shot_values", cls.num_shot_values),
-            num_locations=model_section.get("num_locations", cls.num_locations),
-            num_periods=model_section.get("num_periods", cls.num_periods),
-            num_is_field_goal=model_section.get(
-                "num_is_field_goal", cls.num_is_field_goal
-            ),
-            d_fourier_score_diff=model_section.get(
-                "d_fourier_score_diff", cls.d_fourier_score_diff
-            ),
-            d_fourier_points_total=model_section.get(
-                "d_fourier_points_total", cls.d_fourier_points_total
-            ),
-            d_fourier_shot_distance=model_section.get(
-                "d_fourier_shot_distance", cls.d_fourier_shot_distance
-            ),
-            d_fourier_x_legacy=model_section.get(
-                "d_fourier_x_legacy", cls.d_fourier_x_legacy
-            ),
-            d_fourier_y_legacy=model_section.get(
-                "d_fourier_y_legacy", cls.d_fourier_y_legacy
-            ),
-            batch_size=training_section.get("batch_size", cls.batch_size),
-            learning_rate=training_section.get("learning_rate", cls.learning_rate),
-            weight_decay=training_section.get("weight_decay", cls.weight_decay),
-            epochs=training_section.get("epochs", cls.epochs),
-            device_str=training_section.get("device", cls.device_str),
-            checkpoint_dir=training_section.get("checkpoint_dir", cls.checkpoint_dir),
-            cache_db_path=data_section.get("cache_db_path", cls.cache_db_path),
+            d_model=_m("d_model"),
+            n_heads=_m("n_heads"),
+            n_layers=_m("n_layers"),
+            d_fourier=_m("d_fourier"),
+            kaiser_beta=_m("kaiser_beta"),
+            dropout=_m("dropout"),
+            max_sequence_length=_m("max_sequence_length"),
+            num_action_categories=_m("num_action_categories"),
+            num_players=_m("num_players"),
+            num_sub_types=_m("num_sub_types"),
+            num_teams=_m("num_teams"),
+            num_shot_results=_m("num_shot_results"),
+            num_shot_values=_m("num_shot_values"),
+            num_locations=_m("num_locations"),
+            num_periods=_m("num_periods"),
+            num_is_field_goal=_m("num_is_field_goal"),
+            d_fourier_score_diff=_m("d_fourier_score_diff"),
+            d_fourier_points_total=_m("d_fourier_points_total"),
+            d_fourier_shot_distance=_m("d_fourier_shot_distance"),
+            d_fourier_x_legacy=_m("d_fourier_x_legacy"),
+            d_fourier_y_legacy=_m("d_fourier_y_legacy"),
+            batch_size=_t("batch_size"),
+            learning_rate=_t("learning_rate"),
+            weight_decay=_t("weight_decay"),
+            epochs=_t("epochs"),
+            device_str=_t("device_str", yaml_key="device"),
+            checkpoint_dir=_t("checkpoint_dir"),
+            cache_db_path=_d("cache_db_path"),
         )

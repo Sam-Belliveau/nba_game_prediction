@@ -21,7 +21,11 @@ model:
   num_locations: 4
   num_periods: 8
   num_is_field_goal: 3
-  num_continuous_features: 5
+  d_fourier_score_diff: 32
+  d_fourier_points_total: 32
+  d_fourier_shot_distance: 12
+  d_fourier_x_legacy: 12
+  d_fourier_y_legacy: 12
 
 training:
   batch_size: 32
