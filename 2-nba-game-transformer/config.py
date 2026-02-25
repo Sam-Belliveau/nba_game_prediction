@@ -19,6 +19,8 @@ _DEFAULT_LOSS_WEIGHTS: dict[str, float] = {
     "ce_team": 1.0,
     "ce_sub_type": 0.1,
     "ce_period": 0.05,
+    "aux_next_scorer": 1.5,
+    "aux_score_delta": 2.0,
 }
 
 

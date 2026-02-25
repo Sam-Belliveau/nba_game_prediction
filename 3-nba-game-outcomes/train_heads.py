@@ -53,8 +53,6 @@ INPUT_KEYS = [
     "period_ids",
     "sub_type_ids",
     "team_ids",
-    "x_legacy",
-    "y_legacy",
     "points_total",
     "padding_mask",
 ]

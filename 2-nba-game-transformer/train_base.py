@@ -2,9 +2,9 @@
 
 Architecture:
   - Tokens are concatenated embeddings from 8 streams
-  - The model predicts the next token's full embedding vector
-  - Sinusoidal stream slices: cosine similarity loss vs target encoding
-  - Categorical stream slices: cross-entropy via readout heads
+  - Per-stream MLP heads predict sinusoidal streams (cosine sim loss)
+  - Full-context readout heads predict categorical streams (cross-entropy loss)
+  - Auxiliary heads predict game-state targets (next_scorer, score_delta)
 
 Optimized for throughput:
   - Dataset preloaded into memory (no per-sample I/O)
@@ -50,8 +50,6 @@ INPUT_KEYS = [
     "period_ids",
     "sub_type_ids",
     "team_ids",
-    "x_legacy",
-    "y_legacy",
     "points_total",
     "padding_mask",
 ]
@@ -115,6 +113,8 @@ TASK_NAMES = [
     "ce_team",
     "ce_sub_type",
     "ce_period",
+    "aux_next_scorer",
+    "aux_score_delta",
 ]
 
 
@@ -147,24 +147,23 @@ def compute_multi_task_loss(
 
     padding_mask = batch["padding_mask"].to(device, non_blocking=True)
     active_mask = ~padding_mask
-    pred_emb = outputs["pred_embedding"]  # (B, T, d_model)
 
-    # ---- Sinusoidal stream losses (cosine similarity) ----
+    # ---- Sinusoidal stream losses (cosine similarity via per-stream heads) ----
     sinusoidal_streams = [
-        ("cos_clock", "target_game_clock_emb", model.slice_time),
-        ("cos_pts_diff", "target_score_diff_emb", model.slice_score_diff),
-        ("cos_pts", "target_points_total_emb", model.slice_points_total),
+        ("cos_clock", "target_game_clock_emb", "pred_time"),
+        ("cos_pts_diff", "target_score_diff_emb", "pred_score_diff"),
+        ("cos_pts", "target_points_total_emb", "pred_points_total"),
     ]
 
     has_active = active_mask.any()
 
-    for name, target_key, stream_slice in sinusoidal_streams:
+    for name, target_key, pred_key in sinusoidal_streams:
         target_emb = batch[target_key].to(device, non_blocking=True)
-        pred_slice = pred_emb[..., stream_slice[0] : stream_slice[1]]
+        pred = outputs[pred_key]
 
         if has_active:
             cos_sim = F.cosine_similarity(
-                pred_slice[active_mask],
+                pred[active_mask],
                 target_emb[active_mask],
                 dim=-1,
             )
@@ -174,7 +173,7 @@ def compute_multi_task_loss(
 
         raw_losses.append((name, raw_loss))
 
-    # ---- Categorical stream losses (cross-entropy) ----
+    # ---- Categorical stream losses (cross-entropy via full-context heads) ----
     categorical_streams = [
         ("ce_action", "logits_action", "target_actions", 31),
         ("ce_player", "logits_player", "target_players", 0),
@@ -192,6 +191,28 @@ def compute_multi_task_loss(
             ignore_index=ignore_idx,
         )
         raw_losses.append((name, ce_loss))
+
+    # ---- Auxiliary game-state losses ----
+    # Next scorer: 3-class CE (home=0, away=1, neither=2)
+    next_scorer_logits = outputs["logits_next_scorer"]
+    next_scorer_targets = batch["target_next_scorer"].to(device, non_blocking=True)
+    aux_ns_loss = F.cross_entropy(
+        next_scorer_logits.view(-1, 3),
+        next_scorer_targets.reshape(-1),
+    )
+    raw_losses.append(("aux_next_scorer", aux_ns_loss))
+
+    # Score delta: Huber regression (MSE would produce huge initial losses
+    # that poison the exp-space EMA — Huber transitions to linear for |e|>1)
+    pred_delta = outputs["pred_score_delta"].squeeze(-1)  # (B, T)
+    target_delta = batch["target_score_delta"].to(device, non_blocking=True)
+    if has_active:
+        aux_sd_loss = F.smooth_l1_loss(
+            pred_delta[active_mask], target_delta[active_mask]
+        )
+    else:
+        aux_sd_loss = torch.tensor(0.0, device=device)
+    raw_losses.append(("aux_score_delta", aux_sd_loss))
 
     # ---- Exp-space EMA normalise + weight and sum ----
     weighted_parts: list[torch.Tensor] = []
@@ -283,6 +304,9 @@ def train_one_epoch(
             ce = " | ".join(
                 f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
             )
+            aux = " | ".join(
+                f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("aux_")
+            )
 
             def _ln_ema(k: str) -> str:
                 v = loss_ema.get(k)
@@ -290,10 +314,13 @@ def train_one_epoch(
 
             ema_cos = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("cos_"))
             ema_ce = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("ce_"))
+            ema_aux = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("aux_"))
             logger.info("     cos: %s", cos)
             logger.info(" ema cos: %s", ema_cos)
             logger.info("      ce: %s", ce)
             logger.info(" ema  ce: %s", ema_ce)
+            logger.info("     aux: %s", aux)
+            logger.info(" ema aux: %s", ema_aux)
 
     avg_loss = (running_loss / max(num_batches, 1)).item()
     return avg_loss
@@ -474,8 +501,10 @@ def main() -> None:
                 for k, v in ckpt_state.items():
                     if k in model_state and v.shape != model_state[k].shape:
                         resized.append(k)
-                    else:
+                    elif k in model_state:
                         compatible[k] = v
+                    else:
+                        logger.info("Skipping checkpoint key (not in model): %s", k)
                 load_model.load_state_dict(compatible, strict=False)
                 for k in resized:
                     old_t = ckpt_state[k]
@@ -488,8 +517,8 @@ def main() -> None:
                         list(model_state[k].shape),
                     )
                 logger.warning(
-                    "Loaded checkpoint with resized embeddings — vocab size "
-                    "changed. New embedding rows keep random initialisation. "
+                    "Loaded checkpoint with resized/missing layers — architecture "
+                    "changed. New layers keep random initialisation. "
                     "Optimizer state reset."
                 )
             else:

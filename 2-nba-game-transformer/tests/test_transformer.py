@@ -1,4 +1,4 @@
-"""Tests for the refactored Causal NBA Transformer (concatenated tokens).
+"""Tests for the refactored Causal NBA Transformer (per-stream MLP heads).
 
 Covers:
   - SinusoidalEncoding shape and properties
@@ -6,6 +6,9 @@ Covers:
   - Concatenated token formation
   - Causal mask correctness
   - Full model forward + backward pass with new architecture
+  - Per-stream MLP head outputs
+  - Auxiliary game-state head outputs
+  - StreamMLP shape verification
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ if str(TRANSFORMER_DIR) not in sys.path:
 
 from config import TransformerConfig, resolve_device
 from fourier_features import SinusoidalEncoding
-from model import CausalNBATransformer, PeriodEmbedding
+from model import CausalNBATransformer, PeriodEmbedding, StreamMLP
 
 
 # Use CPU for deterministic, fast testing
@@ -67,8 +70,6 @@ def sample_batch() -> dict[str, torch.Tensor]:
         "period_ids": torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN)),
         "sub_type_ids": torch.randint(0, 64, (BATCH_SIZE, SEQ_LEN)),
         "team_ids": torch.randint(0, 40, (BATCH_SIZE, SEQ_LEN)),
-        "x_legacy": torch.randn(BATCH_SIZE, SEQ_LEN) * 100,
-        "y_legacy": torch.randn(BATCH_SIZE, SEQ_LEN) * 100,
         "points_total": torch.randint(0, 50, (BATCH_SIZE, SEQ_LEN)).float(),
         "padding_mask": torch.zeros(BATCH_SIZE, SEQ_LEN, dtype=torch.bool),
     }
@@ -125,6 +126,24 @@ class TestEmbeddings:
 
 
 # =====================================================================
+# StreamMLP
+# =====================================================================
+
+
+class TestStreamMLP:
+    def test_output_shape(self) -> None:
+        mlp = StreamMLP(d_input=160, d_output=32)
+        x = torch.randn(BATCH_SIZE, SEQ_LEN, 160)
+        assert mlp(x).shape == (BATCH_SIZE, SEQ_LEN, 32)
+
+    def test_different_stream_sizes(self) -> None:
+        for d_out in [8, 16, 32, 64, 128]:
+            mlp = StreamMLP(d_input=160, d_output=d_out)
+            x = torch.randn(2, 5, 160)
+            assert mlp(x).shape == (2, 5, d_out)
+
+
+# =====================================================================
 # Causal Mask
 # =====================================================================
 
@@ -177,8 +196,22 @@ class TestCausalNBATransformer:
 
         d_model = TEST_CONFIG.d_model
 
-        # Predicted embedding (same shape as input token)
-        assert outputs["pred_embedding"].shape == (BATCH_SIZE, SEQ_LEN, d_model)
+        # Per-stream MLP predictions
+        assert outputs["pred_time"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_time_dims,
+        )
+        assert outputs["pred_score_diff"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_score_diff_dims,
+        )
+        assert outputs["pred_points_total"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.d_points_total_dims,
+        )
 
         # Categorical readout logits
         assert outputs["logits_action"].shape == (
@@ -201,6 +234,15 @@ class TestCausalNBATransformer:
             SEQ_LEN,
             TEST_CONFIG.num_sub_types,
         )
+        assert outputs["logits_period"].shape == (
+            BATCH_SIZE,
+            SEQ_LEN,
+            TEST_CONFIG.num_periods,
+        )
+
+        # Auxiliary heads
+        assert outputs["logits_next_scorer"].shape == (BATCH_SIZE, SEQ_LEN, 3)
+        assert outputs["pred_score_delta"].shape == (BATCH_SIZE, SEQ_LEN, 1)
 
         # Hidden states
         assert outputs["hidden_states"].shape == (BATCH_SIZE, SEQ_LEN, d_model)
@@ -218,8 +260,8 @@ class TestCausalNBATransformer:
             targets.reshape(-1),
         )
 
-        # Cosine similarity on time slice of pred_embedding
-        pred_time = outputs["pred_embedding"][..., : TEST_CONFIG.d_time_dims]
+        # Cosine similarity on per-stream time prediction
+        pred_time = outputs["pred_time"]
         target_time = model.time_encoding(sample_batch["game_clock"])
         cos_loss = (
             1.0
@@ -230,7 +272,18 @@ class TestCausalNBATransformer:
             )
         ).mean()
 
-        total_loss = ce_loss + cos_loss
+        # Auxiliary head losses
+        ns_logits = outputs["logits_next_scorer"]
+        ns_targets = torch.randint(0, 3, (BATCH_SIZE, SEQ_LEN))
+        ns_loss = torch.nn.functional.cross_entropy(
+            ns_logits.reshape(-1, 3), ns_targets.reshape(-1)
+        )
+
+        sd_pred = outputs["pred_score_delta"].squeeze(-1)
+        sd_targets = torch.randn(BATCH_SIZE, SEQ_LEN)
+        sd_loss = torch.nn.functional.mse_loss(sd_pred, sd_targets)
+
+        total_loss = ce_loss + cos_loss + ns_loss + sd_loss
         total_loss.backward()
 
         has_grad = any(
@@ -247,8 +300,11 @@ class TestCausalNBATransformer:
             out1 = model(**sample_batch)
             out2 = model(**sample_batch)
 
-        assert torch.allclose(out1["pred_embedding"], out2["pred_embedding"], atol=1e-6)
+        assert torch.allclose(out1["pred_time"], out2["pred_time"], atol=1e-6)
         assert torch.allclose(out1["logits_action"], out2["logits_action"], atol=1e-6)
+        assert torch.allclose(
+            out1["logits_next_scorer"], out2["logits_next_scorer"], atol=1e-6
+        )
 
     def test_logits_are_finite(self, sample_batch: dict[str, torch.Tensor]) -> None:
         model = CausalNBATransformer(TEST_CONFIG)
@@ -276,6 +332,40 @@ class TestCausalNBATransformer:
         for i in range(len(slices) - 1):
             assert slices[i][1] == slices[i + 1][0]
         assert slices[-1][1] == TEST_CONFIG.d_model
+
+    def test_kwargs_absorbs_extra_inputs(
+        self, sample_batch: dict[str, torch.Tensor]
+    ) -> None:
+        """Model should accept x_legacy/y_legacy via **kwargs without error."""
+        model = CausalNBATransformer(TEST_CONFIG)
+        extra_batch = {
+            **sample_batch,
+            "x_legacy": torch.randn(BATCH_SIZE, SEQ_LEN),
+            "y_legacy": torch.randn(BATCH_SIZE, SEQ_LEN),
+        }
+        outputs = model(**extra_batch)
+        assert "hidden_states" in outputs
+
+    def test_no_pred_embedding_key(self, sample_batch: dict[str, torch.Tensor]) -> None:
+        """Output should not contain old pred_embedding key."""
+        model = CausalNBATransformer(TEST_CONFIG)
+        outputs = model(**sample_batch)
+        assert "pred_embedding" not in outputs
+
+    def test_auxiliary_heads_receive_full_context(self) -> None:
+        """Auxiliary heads should use full d_model, not a slice."""
+        model = CausalNBATransformer(TEST_CONFIG)
+        assert model.next_scorer_head.in_features == TEST_CONFIG.d_model
+        assert model.score_delta_head.in_features == TEST_CONFIG.d_model
+
+    def test_categorical_heads_receive_full_context(self) -> None:
+        """Categorical readout heads should use full d_model, not a slice."""
+        model = CausalNBATransformer(TEST_CONFIG)
+        assert model.readout_action.in_features == TEST_CONFIG.d_model
+        assert model.readout_player.in_features == TEST_CONFIG.d_model
+        assert model.readout_team.in_features == TEST_CONFIG.d_model
+        assert model.readout_sub_type.in_features == TEST_CONFIG.d_model
+        assert model.readout_period.in_features == TEST_CONFIG.d_model
 
 
 # =====================================================================

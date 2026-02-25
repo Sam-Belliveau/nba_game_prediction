@@ -94,8 +94,6 @@ def _load_game_inputs(
     period_ids = [r[4] for r in rows]
     sub_type_ids = [r[5] for r in rows]
     team_ids_mapped = [team_vocab.get(r[6], 0) for r in rows]
-    x_legacy = [float(r[7]) for r in rows]
-    y_legacy = [float(r[8]) for r in rows]
     points_total = [float(r[9]) for r in rows]
 
     inputs = {
@@ -106,8 +104,6 @@ def _load_game_inputs(
         "period_ids": torch.tensor(period_ids, dtype=torch.long).unsqueeze(0),
         "sub_type_ids": torch.tensor(sub_type_ids, dtype=torch.long).unsqueeze(0),
         "team_ids": torch.tensor(team_ids_mapped, dtype=torch.long).unsqueeze(0),
-        "x_legacy": torch.tensor(x_legacy, dtype=torch.float32).unsqueeze(0),
-        "y_legacy": torch.tensor(y_legacy, dtype=torch.float32).unsqueeze(0),
         "points_total": torch.tensor(points_total, dtype=torch.float32).unsqueeze(0),
     }
 
