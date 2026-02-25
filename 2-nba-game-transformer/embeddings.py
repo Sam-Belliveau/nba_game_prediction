@@ -1,4 +1,12 @@
-"""Categorical and continuous embedding layers for NBA event tokens."""
+"""Categorical embedding layers for NBA event tokens.
+
+Only semantically distinct, non-redundant features get embeddings:
+  - Action (32 categories)
+  - Player (~5000 vocab)
+  - SubType (66 categories)
+  - Team (vocab-mapped, like players)
+  - Period (right-sized: small embedding → projection to d_model)
+"""
 
 from __future__ import annotations
 
@@ -61,8 +69,7 @@ class TeamEmbedding(nn.Module):
     """Embedding table for team IDs.
 
     Team ID 0 is reserved as no-team sentinel.
-    Uses a hash-based index: team_id % num_teams to map large NBA team IDs
-    to a compact embedding table.
+    Expects pre-mapped vocab indices from the dataset (proper vocab, no hashing).
     """
 
     def __init__(self, num_teams: int, d_model: int) -> None:
@@ -71,66 +78,23 @@ class TeamEmbedding(nn.Module):
         self.embedding = nn.Embedding(num_teams, d_model, padding_idx=0)
 
     def forward(self, team_ids: torch.Tensor) -> torch.Tensor:
-        # Map large NBA team IDs (e.g. 1610612737) to compact indices
-        compact = team_ids % self.num_teams
-        return self.embedding(compact)
+        return self.embedding(team_ids)
 
 
 class PeriodEmbedding(nn.Module):
-    """Embedding table for period numbers (1-7+, 0 = padding)."""
+    """Right-sized embedding for period numbers (1-7+, 0 = padding).
 
-    def __init__(self, num_periods: int, d_model: int) -> None:
+    Uses a small embedding (d_embed) projected up to d_model, since
+    period has only 8 values and doesn't need full d_model capacity.
+    """
+
+    def __init__(self, num_periods: int, d_model: int, d_embed: int = 32) -> None:
         super().__init__()
         self.num_periods = num_periods
-        self.embedding = nn.Embedding(num_periods, d_model, padding_idx=0)
+        self.embedding = nn.Embedding(num_periods, d_embed, padding_idx=0)
+        self.projection = nn.Linear(d_embed, d_model)
 
     def forward(self, period_ids: torch.Tensor) -> torch.Tensor:
         # Clamp to valid range
         clamped = period_ids.clamp(0, self.num_periods - 1)
-        return self.embedding(clamped)
-
-
-class ShotResultEmbedding(nn.Module):
-    """Embedding table for shot results (NONE=0, MADE=1, MISSED=2, PADDING=3)."""
-
-    def __init__(self, num_shot_results: int, d_model: int) -> None:
-        super().__init__()
-        self.embedding = nn.Embedding(num_shot_results, d_model, padding_idx=3)
-
-    def forward(self, shot_result_ids: torch.Tensor) -> torch.Tensor:
-        return self.embedding(shot_result_ids)
-
-
-class LocationEmbedding(nn.Module):
-    """Embedding table for location (UNKNOWN=0, HOME=1, AWAY=2, PADDING=3)."""
-
-    def __init__(self, num_locations: int, d_model: int) -> None:
-        super().__init__()
-        self.embedding = nn.Embedding(num_locations, d_model, padding_idx=3)
-
-    def forward(self, location_ids: torch.Tensor) -> torch.Tensor:
-        return self.embedding(location_ids)
-
-
-class ShotValueEmbedding(nn.Module):
-    """Embedding table for shot value (0, 1, 2, 3, padding=4)."""
-
-    def __init__(self, num_shot_values: int, d_model: int) -> None:
-        super().__init__()
-        self.embedding = nn.Embedding(num_shot_values, d_model, padding_idx=4)
-
-    def forward(self, shot_value_ids: torch.Tensor) -> torch.Tensor:
-        clamped = shot_value_ids.clamp(0, self.embedding.num_embeddings - 1)
-        return self.embedding(clamped)
-
-
-class IsFieldGoalEmbedding(nn.Module):
-    """Embedding table for is_field_goal binary flag (0, 1, padding=2)."""
-
-    def __init__(self, num_is_field_goal: int, d_model: int) -> None:
-        super().__init__()
-        self.embedding = nn.Embedding(num_is_field_goal, d_model, padding_idx=2)
-
-    def forward(self, is_fg_ids: torch.Tensor) -> torch.Tensor:
-        clamped = is_fg_ids.clamp(0, self.embedding.num_embeddings - 1)
-        return self.embedding(clamped)
+        return self.projection(self.embedding(clamped))

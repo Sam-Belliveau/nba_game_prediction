@@ -30,36 +30,16 @@ class TransformerConfig:
     n_heads: int = 8
     n_layers: int = 6
     d_fourier: int = 64
-    kaiser_beta: float = 14.0
     dropout: float = 0.1
     max_sequence_length: int = 600
     num_action_categories: int = 32
     num_players: int = 5000
 
-    # New vocabulary sizes for PlayByPlayV3 features
+    # Vocabulary sizes
     num_sub_types: int = 66
     num_teams: int = 40  # 30 NBA teams + padding/unknown buffer
-    num_shot_results: int = 4  # NONE, MADE, MISSED, PADDING
-    num_shot_values: int = 5  # 0, 1, 2, 3, padding (4)
-    num_locations: int = 4  # UNKNOWN, HOME, AWAY, PADDING
     num_periods: int = 8  # 1-4 regulation + up to 3 OT + padding (0)
-    num_is_field_goal: int = 3  # 0, 1, padding (2)
-    # Per-feature Fourier dimensions (importance-scaled)
-    d_fourier_score_diff: int = 32
-    d_fourier_points_total: int = 32
-    d_fourier_shot_distance: int = 12
-    d_fourier_x_legacy: int = 12
-    d_fourier_y_legacy: int = 12
-
-    @property
-    def d_fourier_continuous_total(self) -> int:
-        return (
-            self.d_fourier_score_diff
-            + self.d_fourier_points_total
-            + self.d_fourier_shot_distance
-            + self.d_fourier_x_legacy
-            + self.d_fourier_y_legacy
-        )
+    d_embed_period: int = 32  # right-sized period embedding (projected to d_model)
 
     # Training
     batch_size: int = 32
@@ -118,23 +98,14 @@ class TransformerConfig:
             n_heads=_m("n_heads"),
             n_layers=_m("n_layers"),
             d_fourier=_m("d_fourier"),
-            kaiser_beta=_m("kaiser_beta"),
             dropout=_m("dropout"),
             max_sequence_length=_m("max_sequence_length"),
             num_action_categories=_m("num_action_categories"),
             num_players=_m("num_players"),
             num_sub_types=_m("num_sub_types"),
             num_teams=_m("num_teams"),
-            num_shot_results=_m("num_shot_results"),
-            num_shot_values=_m("num_shot_values"),
-            num_locations=_m("num_locations"),
             num_periods=_m("num_periods"),
-            num_is_field_goal=_m("num_is_field_goal"),
-            d_fourier_score_diff=_m("d_fourier_score_diff"),
-            d_fourier_points_total=_m("d_fourier_points_total"),
-            d_fourier_shot_distance=_m("d_fourier_shot_distance"),
-            d_fourier_x_legacy=_m("d_fourier_x_legacy"),
-            d_fourier_y_legacy=_m("d_fourier_y_legacy"),
+            d_embed_period=_m("d_embed_period"),
             batch_size=_t("batch_size"),
             learning_rate=_t("learning_rate"),
             weight_decay=_t("weight_decay"),

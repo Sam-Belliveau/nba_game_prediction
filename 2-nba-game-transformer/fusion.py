@@ -1,8 +1,18 @@
 """Token fusion layer: combines all embedding streams into a single d_model vector.
 
 Uses additive fusion — all d_model-sized embeddings are summed element-wise,
-then the Fourier time features are projected up to d_model and added in.
-This preserves full capacity of each embedding (no lossy compression).
+then the sinusoidal time features are projected up to d_model and added in.
+Positional embedding is included inside the fusion (before LayerNorm).
+
+Streams (7 total):
+    1. Sinusoidal time features    (d_fourier → projected to d_model)
+    2. Action embedding            (d_model)
+    3. Player embedding            (d_model)
+    4. Sub-type embedding          (d_model)
+    5. Team embedding              (d_model)
+    6. Period embedding            (d_model, already projected from d_embed)
+    7. Continuous MLP projection   (d_model)
+    + Learned positional embedding (d_model)
 """
 
 from __future__ import annotations
@@ -12,34 +22,22 @@ import torch.nn as nn
 
 
 class TokenFusion(nn.Module):
-    """Additive fusion of heterogeneous embedding streams.
+    """Additive fusion of embedding streams with integrated positional encoding.
 
-    All d_model-sized streams are summed. The Fourier time features
-    (d_fourier) are linearly projected up to d_model first, then added.
-
-    This is the same pattern used by BERT/GPT: token + position + segment
-    embeddings are summed, not concatenated.
-
-    Input streams (all shape (B, T, d_model) except fourier):
-        - Fourier time features:        (B, T, d_fourier)
-        - Action embedding:             (B, T, d_model)
-        - Player 1 embedding:           (B, T, d_model)
-        - Sub-type embedding:           (B, T, d_model)
-        - Team embedding:               (B, T, d_model)
-        - Period embedding:             (B, T, d_model)
-        - Shot result embedding:        (B, T, d_model)
-        - Location embedding:           (B, T, d_model)
-        - Shot value embedding:         (B, T, d_model)
-        - Is-field-goal embedding:      (B, T, d_model)
-        - Continuous features:          (B, T, d_model)
-
-    Output:
-        - Fused token:                  (B, T, d_model)
+    All d_model-sized streams are summed together with the projected time
+    features and a learned positional embedding, then normalized.
     """
 
-    def __init__(self, d_fourier: int, d_model: int, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_fourier: int,
+        d_model: int,
+        max_sequence_length: int,
+        dropout: float = 0.1,
+    ) -> None:
         super().__init__()
         self.fourier_projection = nn.Linear(d_fourier, d_model)
+        self.position_embedding = nn.Embedding(max_sequence_length, d_model)
         self.layer_norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
@@ -51,10 +49,6 @@ class TokenFusion(nn.Module):
         sub_type_embedding: torch.Tensor,
         team_embedding: torch.Tensor,
         period_embedding: torch.Tensor,
-        shot_result_embedding: torch.Tensor,
-        location_embedding: torch.Tensor,
-        shot_value_embedding: torch.Tensor,
-        is_field_goal_embedding: torch.Tensor,
         continuous_projection: torch.Tensor,
     ) -> torch.Tensor:
         """Fuse all embedding streams via element-wise addition.
@@ -62,10 +56,16 @@ class TokenFusion(nn.Module):
         Returns:
             (B, T, d_model)
         """
-        # Project Fourier time features to d_model
+        B, T, _ = action_embedding.shape
+
+        # Project sinusoidal time features to d_model
         fourier_proj = self.fourier_projection(fourier_features)
 
-        # Sum all streams
+        # Learned positional embedding
+        positions = torch.arange(T, device=action_embedding.device)
+        pos_emb = self.position_embedding(positions)
+
+        # Sum all streams (including position — before LayerNorm)
         fused = (
             fourier_proj
             + action_embedding
@@ -73,11 +73,8 @@ class TokenFusion(nn.Module):
             + sub_type_embedding
             + team_embedding
             + period_embedding
-            + shot_result_embedding
-            + location_embedding
-            + shot_value_embedding
-            + is_field_goal_embedding
             + continuous_projection
+            + pos_emb
         )
 
         return self.dropout(self.layer_norm(fused))

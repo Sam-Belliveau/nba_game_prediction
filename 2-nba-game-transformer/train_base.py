@@ -1,12 +1,15 @@
 """Training script for self-supervised next-token pretraining (multi-head).
 
+Refactored architecture:
+  - 4 categorical heads: action, sub_type, player, team
+  - 5 continuous scalar heads: game_clock, score_diff, points_total, x_legacy, y_legacy
+  - Huber loss for continuous targets (interpretable, proper gradients)
+  - No Fourier target encoding — direct scalar prediction
+
 Optimized for throughput:
   - Dataset preloaded into memory (no per-sample I/O)
-  - DataLoader with workers, pin_memory, persistent_workers
   - set_to_none=True for zero_grad, non_blocking .to() transfers
-  - Vectorized target Fourier encoding
   - Deferred .item() calls (only on log steps)
-  - Optional torch.compile
 
 Usage:
     python train_base.py
@@ -18,16 +21,16 @@ from __future__ import annotations
 import argparse
 import logging
 import pathlib
+import re
 import sys
 import time
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, random_split
 
 from config import TransformerConfig
 from dataset import NBAGameDataset
-from fourier_features import KaiserFourierEmbedding, ContinuousFourierEncoder
 from model import CausalNBATransformer
 
 logging.basicConfig(
@@ -43,22 +46,15 @@ CATEGORICAL_HEADS = [
     ("logits_sub_type", "target_sub_types", 65),
     ("logits_player", "target_players", 0),
     ("logits_team", "target_teams", 0),
-    ("logits_period", "target_periods", 0),
-    ("logits_shot_result", "target_shot_results", 3),
-    ("logits_location", "target_locations", 3),
-    ("logits_is_field_goal", "target_is_field_goals", 2),
-    ("logits_shot_value", "target_shot_values", 4),
 ]
 
-# Continuous heads: (pred_key, target_key, encoder_method, importance_weight)
-# Higher weight = more important feature
+# Continuous heads: (pred_key, target_key, importance_weight)
 CONTINUOUS_HEADS = [
-    ("pred_game_clock", "target_game_clock", "game_clock", 0.5),
-    ("pred_score_diff", "target_score_diff", "score_diff", 1.0),
-    ("pred_points_total", "target_points_total", "points_total", 1.0),
-    ("pred_shot_distance", "target_shot_distance", "shot_distance", 0.3),
-    ("pred_x_legacy", "target_x_legacy", "x_legacy", 0.3),
-    ("pred_y_legacy", "target_y_legacy", "y_legacy", 0.3),
+    ("pred_game_clock", "target_game_clock", 0.5),
+    ("pred_score_diff", "target_score_diff", 1.0),
+    ("pred_points_total", "target_points_total", 1.0),
+    ("pred_x_legacy", "target_x_legacy", 0.3),
+    ("pred_y_legacy", "target_y_legacy", 0.3),
 ]
 
 # Input keys needed from the batch (everything except targets and padding_mask)
@@ -70,30 +66,51 @@ INPUT_KEYS = [
     "period_ids",
     "sub_type_ids",
     "team_ids",
-    "shot_result_ids",
-    "is_field_goal_ids",
-    "shot_value_ids",
     "x_legacy",
     "y_legacy",
-    "shot_distance",
     "points_total",
-    "location_ids",
     "padding_mask",
 ]
+
+
+def find_latest_checkpoint(checkpoint_dir: pathlib.Path) -> pathlib.Path | None:
+    """Scan checkpoint_dir for base_model_epoch_*.pt and return the latest."""
+    best_epoch = -1
+    best_path: pathlib.Path | None = None
+    pattern = re.compile(r"base_model_epoch_(\d+)\.pt$")
+    for p in checkpoint_dir.glob("base_model_epoch_*.pt"):
+        m = pattern.search(p.name)
+        if m:
+            epoch = int(m.group(1))
+            if epoch > best_epoch:
+                best_epoch = epoch
+                best_path = p
+    return best_path
+
+
+def prune_old_checkpoints(
+    checkpoint_dir: pathlib.Path, current_epoch: int, keep: int = 10
+) -> None:
+    """Delete base_model_epoch_*.pt files older than `keep` epochs."""
+    pattern = re.compile(r"base_model_epoch_(\d+)\.pt$")
+    cutoff = current_epoch - keep
+    for p in checkpoint_dir.glob("base_model_epoch_*.pt"):
+        m = pattern.search(p.name)
+        if m and int(m.group(1)) < cutoff:
+            p.unlink()
+            logger.info("Pruned old checkpoint: %s", p.name)
 
 
 def compute_multi_task_loss(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
     device: torch.device,
-    fourier_encoder: ContinuousFourierEncoder,
-    time_encoder: KaiserFourierEmbedding,
     log_this_step: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float] | None]:
     """Compute the weighted multi-task loss.
 
     Categorical heads use cross-entropy.
-    Continuous heads use cosine similarity against target Fourier embeddings.
+    Continuous heads use Huber loss on raw scalar predictions.
 
     When log_this_step is False, skips building the loss_dict to avoid
     GPU→CPU syncs from .item() calls.
@@ -105,64 +122,41 @@ def compute_multi_task_loss(
     total_loss = torch.tensor(0.0, device=device)
     loss_dict: dict[str, float] | None = {} if log_this_step else None
 
+    padding_mask = batch["padding_mask"].to(device, non_blocking=True)  # (B, T)
+    active_mask = ~padding_mask  # True where NOT padded
+
     # --- Categorical losses (cross-entropy) ---
     for logit_key, target_key, ignore_idx in CATEGORICAL_HEADS:
         logits = outputs[logit_key]  # (B, T, C)
         targets = batch[target_key].to(device, non_blocking=True)  # (B, T)
-        num_classes = logits.size(-1)
-        # Hash targets to match compact embedding tables (team only now)
-        if target_key == "target_teams":
-            targets = targets % num_classes
-        flat_targets = targets.reshape(-1)
-        # Guard: if ALL targets are ignore_index, CE returns NaN — skip
-        has_valid = (flat_targets != ignore_idx).any().item()
-        if has_valid:
-            ce_loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)),
-                flat_targets,
-                ignore_index=ignore_idx,
-            )
-            total_loss = total_loss + ce_loss
-            if loss_dict is not None:
-                loss_dict[logit_key.replace("logits_", "ce_")] = ce_loss.item()
-        else:
-            if loss_dict is not None:
-                loss_dict[logit_key.replace("logits_", "ce_")] = 0.0
 
-    # --- Continuous losses (cosine similarity in Fourier embedding space) ---
-    padding_mask = batch["padding_mask"].to(device, non_blocking=True)  # (B, T)
-    active_mask = ~padding_mask  # True where NOT padded
+        ce_loss = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)),
+            targets.reshape(-1),
+            ignore_index=ignore_idx,
+        )
+        total_loss = total_loss + ce_loss
+        if loss_dict is not None:
+            loss_dict[logit_key.replace("logits_", "ce_")] = ce_loss.item()
+
+    # --- Continuous losses (Huber loss on raw scalars) ---
     has_active = active_mask.any()
 
-    # Precompute all target Fourier embeddings in one no_grad block
-    with torch.no_grad():
-        target_embs: dict[str, torch.Tensor] = {}
-        for _, target_key, encoder_name, _ in CONTINUOUS_HEADS:
-            target_raw = batch[target_key].to(device, non_blocking=True)
-            if encoder_name == "game_clock":
-                target_embs[target_key] = time_encoder(target_raw)
-            else:
-                target_embs[target_key] = fourier_encoder.encode_single(
-                    target_raw, encoder_name
-                )
-
-    for pred_key, target_key, encoder_name, weight in CONTINUOUS_HEADS:
-        pred_emb = outputs[pred_key]  # (B, T, d_fourier_feature)
-        target_emb = target_embs[target_key]
+    for pred_key, target_key, weight in CONTINUOUS_HEADS:
+        pred = outputs[pred_key]  # (B, T)
+        target = batch[target_key].to(device, non_blocking=True)  # (B, T)
 
         if has_active:
-            pred_active = pred_emb[active_mask]
-            target_active = target_emb[active_mask]
-
-            cos_sim = F.cosine_similarity(pred_active, target_active, dim=-1)
-            cos_loss = (1.0 - cos_sim).mean()
+            pred_active = pred[active_mask]
+            target_active = target[active_mask]
+            huber_loss = F.huber_loss(pred_active, target_active, delta=1.0)
         else:
-            cos_loss = torch.tensor(0.0, device=device)
+            huber_loss = torch.tensor(0.0, device=device)
 
-        total_loss = total_loss + weight * cos_loss
+        total_loss = total_loss + weight * huber_loss
         if loss_dict is not None:
-            name = target_key.replace("target_", "cos_")
-            loss_dict[name] = cos_loss.item()
+            name = target_key.replace("target_", "huber_")
+            loss_dict[name] = huber_loss.item()
 
     if loss_dict is not None:
         loss_dict["total"] = total_loss.item()
@@ -177,8 +171,6 @@ def train_one_epoch(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     device: torch.device,
     epoch: int,
-    fourier_encoder: ContinuousFourierEncoder,
-    time_encoder: KaiserFourierEmbedding,
     log_interval: int = 10,
 ) -> float:
     model.train()
@@ -198,8 +190,6 @@ def train_one_epoch(
             outputs,
             batch,
             device,
-            fourier_encoder,
-            time_encoder,
             log_this_step=log_this_step,
         )
 
@@ -214,20 +204,42 @@ def train_one_epoch(
         if log_this_step and loss_dict is not None:
             ce_action = loss_dict.get("ce_action", 0)
             ce_sub = loss_dict.get("ce_sub_type", 0)
-            cos_score = loss_dict.get("cos_score_diff", 0)
+            huber_score = loss_dict.get("huber_score_diff", 0)
             logger.info(
-                "Epoch %d | Batch %d | Total: %.4f | CE_act: %.4f | CE_sub: %.4f | Cos_score: %.4f | LR: %.2e",
+                "Epoch %d | Batch %d | Total: %.4f | CE_act: %.4f | CE_sub: %.4f | Huber_score: %.4f | LR: %.2e",
                 epoch,
                 batch_idx + 1,
                 loss_dict["total"],
                 ce_action,
                 ce_sub,
-                cos_score,
+                huber_score,
                 scheduler.get_last_lr()[0],
             )
 
     avg_loss = (running_loss / max(num_batches, 1)).item()
     return avg_loss
+
+
+@torch.no_grad()
+def evaluate(
+    model: CausalNBATransformer,
+    dataloader: DataLoader,
+    device: torch.device,
+) -> float:
+    """Run a no-grad forward pass over the validation set and return avg loss."""
+    model.eval()
+    running_loss = torch.tensor(0.0, device=device)
+    num_batches = 0
+
+    for batch in dataloader:
+        inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
+        outputs = model(**inputs)
+        loss, _ = compute_multi_task_loss(outputs, batch, device, log_this_step=False)
+        running_loss += loss.detach()
+        num_batches += 1
+
+    model.train()
+    return (running_loss / max(num_batches, 1)).item()
 
 
 def main() -> None:
@@ -263,7 +275,10 @@ def main() -> None:
         limit_games=args.limit_games,
     )
     logger.info(
-        "Dataset: %d games, %d unique players", len(dataset), dataset.num_players
+        "Dataset: %d games, %d unique players, %d unique teams",
+        len(dataset),
+        dataset.num_players,
+        dataset.num_teams,
     )
 
     if len(dataset) == 0:
@@ -273,7 +288,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    # Update config with actual player count from vocab
+    # Update config with actual player/team counts from vocab
     config = TransformerConfig(
         **{
             **{
@@ -281,17 +296,36 @@ def main() -> None:
                 for f in config.__dataclass_fields__.values()
             },
             "num_players": dataset.num_players,
+            "num_teams": dataset.num_teams,
         }
     )
 
-    # DataLoader — data is fully in-memory so workers add serialization
-    # overhead rather than I/O parallelism. MPS doesn't support pin_memory.
-    dataloader = DataLoader(
+    # Train / validation split (90/10)
+    total = len(dataset)
+    val_size = max(1, int(total * 0.1))
+    train_size = total - val_size
+    train_dataset, val_dataset = random_split(
         dataset,
+        [train_size, val_size],
+        generator=torch.Generator().manual_seed(42),
+    )
+    logger.info("Split: %d train / %d val games", train_size, val_size)
+
+    # DataLoaders — data is fully in-memory so workers add serialization
+    # overhead rather than I/O parallelism. MPS doesn't support pin_memory.
+    train_loader = DataLoader(
+        train_dataset,
         batch_size=config.batch_size,
         shuffle=True,
         num_workers=0,
         drop_last=True,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=config.batch_size,
+        shuffle=False,
+        num_workers=0,
+        drop_last=False,
     )
 
     # Model
@@ -307,46 +341,97 @@ def main() -> None:
         except Exception as e:
             logger.warning("torch.compile failed, running without: %s", e)
 
-    # Fourier encoders for target embedding computation (shared with model)
-    # If model was compiled, access the underlying module
-    base_model = model._orig_mod if hasattr(model, "_orig_mod") else model
-    fourier_encoder = base_model.continuous_fourier
-    time_encoder = base_model.fourier_embedding
-
     # Optimizer + Scheduler
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
     )
-    total_steps = config.epochs * len(dataloader)
+    total_steps = config.epochs * len(train_loader)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
         T_max=max(total_steps, 1),
     )
 
-    # Training loop
+    # Resume from latest checkpoint if available
     config.resolved_checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    start_epoch = 0
+    latest_ckpt = find_latest_checkpoint(config.resolved_checkpoint_dir)
+    if latest_ckpt is not None:
+        logger.info("Resuming from checkpoint: %s", latest_ckpt)
+        try:
+            ckpt = torch.load(latest_ckpt, map_location=device, weights_only=False)
+        except RuntimeError as e:
+            logger.warning(
+                "Checkpoint %s is corrupted (%s), skipping", latest_ckpt.name, e
+            )
+            ckpt = None
+        if ckpt is not None:
+            load_model = model._orig_mod if hasattr(model, "_orig_mod") else model
+            try:
+                load_model.load_state_dict(ckpt["model_state_dict"])
+            except RuntimeError:
+                # Vocab size changed (e.g. new players from additional data).
+                # strict=False doesn't handle shape mismatches, so we
+                # manually filter mismatched keys, load the rest, then
+                # copy old weights into the new (larger) tensors.
+                ckpt_state = ckpt["model_state_dict"]
+                model_state = load_model.state_dict()
+                compatible, resized = {}, []
+                for k, v in ckpt_state.items():
+                    if k in model_state and v.shape != model_state[k].shape:
+                        resized.append(k)
+                    else:
+                        compatible[k] = v
+                load_model.load_state_dict(compatible, strict=False)
+                # Copy old weights into the leading slice of expanded params
+                for k in resized:
+                    old_t = ckpt_state[k]
+                    slices = tuple(slice(0, s) for s in old_t.shape)
+                    model_state[k][slices] = old_t
+                    logger.info(
+                        "Expanded %s: %s → %s",
+                        k,
+                        list(old_t.shape),
+                        list(model_state[k].shape),
+                    )
+                logger.warning(
+                    "Loaded checkpoint with resized embeddings — vocab size "
+                    "changed (checkpoint had different player/team count). "
+                    "New embedding rows keep their random initialisation. "
+                    "Optimizer state reset (momentum buffers had old shapes)."
+                )
+            else:
+                # Only restore optimizer/scheduler when shapes fully match
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            start_epoch = ckpt["epoch"]
+            logger.info(
+                "Resumed at epoch %d (loss was %.4f)", start_epoch, ckpt["loss"]
+            )
 
-    for epoch in range(1, config.epochs + 1):
+    # Training loop
+    for epoch in range(start_epoch + 1, config.epochs + 1):
         epoch_start = time.monotonic()
         avg_loss = train_one_epoch(
             model,
-            dataloader,
+            train_loader,
             optimizer,
             scheduler,
             device,
             epoch,
-            fourier_encoder,
-            time_encoder,
         )
         epoch_time = time.monotonic() - epoch_start
 
+        # Validation
+        val_loss = evaluate(model, val_loader, device)
+
         logger.info(
-            "Epoch %d/%d | Avg Loss: %.4f | Time: %.1fs",
+            "Epoch %d/%d | Train Loss: %.4f | Val Loss: %.4f | Time: %.1fs",
             epoch,
             config.epochs,
             avg_loss,
+            val_loss,
             epoch_time,
         )
 
@@ -362,12 +447,17 @@ def main() -> None:
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
                 "loss": avg_loss,
+                "val_loss": val_loss,
                 "config": config,
                 "player_vocab": dataset.player_vocab,
+                "team_vocab": dataset.team_vocab,
             },
             checkpoint_path,
         )
         logger.info("Saved checkpoint: %s", checkpoint_path)
+
+        # Prune old checkpoints (keep last 10)
+        prune_old_checkpoints(config.resolved_checkpoint_dir, epoch, keep=10)
 
     # Save final model
     final_path = config.resolved_checkpoint_dir / "base_model_final.pt"
@@ -377,6 +467,7 @@ def main() -> None:
             "model_state_dict": save_model.state_dict(),
             "config": config,
             "player_vocab": dataset.player_vocab,
+            "team_vocab": dataset.team_vocab,
         },
         final_path,
     )
