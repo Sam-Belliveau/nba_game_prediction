@@ -84,6 +84,27 @@ def prune_old_checkpoints(
             logger.info("Pruned old checkpoint: %s", p.name)
 
 
+@torch.no_grad()
+def precompute_target_embeddings(
+    dataset: NBAGameDataset, model: CausalNBATransformer
+) -> None:
+    """Precompute sinusoidal target embeddings and store in each sample dict.
+
+    Must be called while the model is still on CPU (before .to(device)).
+    SinusoidalEncoding is deterministic (sin/cos of fixed frequencies), so
+    encoding targets once eliminates redundant per-batch computation.
+    """
+    stream_encoders = [
+        ("target_game_clock", model.time_encoding),
+        ("target_score_diff", model.score_diff_encoding),
+        ("target_points_total", model.points_total_encoding),
+    ]
+    for sample in dataset._samples:
+        for key, encoder in stream_encoders:
+            sample[f"{key}_emb"] = encoder(sample[key])
+    logger.info("Precomputed sinusoidal target embeddings for %d samples", len(dataset))
+
+
 def compute_multi_task_loss(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
@@ -91,18 +112,16 @@ def compute_multi_task_loss(
     device: torch.device,
     log_this_step: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float] | None]:
-    """Compute the weighted multi-task loss.
+    """Compute the uncertainty-weighted multi-task loss (Kendall et al. 2018).
 
-    Sinusoidal streams: cosine similarity loss (1 - cos_sim) against
-    the target sinusoidal encoding.
-
-    Categorical streams: cross-entropy via readout heads.
+    Each task's raw loss is scaled by a learned precision exp(-log_var)
+    with a log_var regulariser to prevent any task from being ignored.
 
     Returns:
         total_loss: scalar tensor for backpropagation
         loss_dict: per-head losses (only when log_this_step is True)
     """
-    total_loss = torch.tensor(0.0, device=device)
+    losses: list[torch.Tensor] = []
     loss_dict: dict[str, float] | None = {} if log_this_step else None
 
     padding_mask = batch["padding_mask"].to(device, non_blocking=True)  # (B, T)
@@ -111,49 +130,34 @@ def compute_multi_task_loss(
     pred_emb = outputs["pred_embedding"]  # (B, T, d_model)
 
     # ---- Sinusoidal stream losses (cosine similarity) ----
-    # For each sinusoidal stream: encode the target value, extract the
-    # predicted slice, compute cosine similarity
-
+    # Target embeddings are precomputed in the dataset (deterministic sin/cos).
     sinusoidal_streams = [
-        ("game_clock", "target_game_clock", model.slice_time, model.time_encoding, 1.0),
-        (
-            "score_diff",
-            "target_score_diff",
-            model.slice_score_diff,
-            model.score_diff_encoding,
-            2.0,
-        ),
-        (
-            "points_total",
-            "target_points_total",
-            model.slice_points_total,
-            model.points_total_encoding,
-            2.0,
-        ),
+        ("cos_game_clock", "target_game_clock_emb", model.slice_time),
+        ("cos_score_diff", "target_score_diff_emb", model.slice_score_diff),
+        ("cos_points_total", "target_points_total_emb", model.slice_points_total),
     ]
 
     has_active = active_mask.any()
 
-    for name, target_key, stream_slice, encoding, weight in sinusoidal_streams:
-        target_vals = batch[target_key].to(device, non_blocking=True)  # (B, T)
-        target_emb = encoding(target_vals)  # (B, T, d_stream)
+    for task_name, target_emb_key, stream_slice in sinusoidal_streams:
+        target_emb = batch[target_emb_key].to(device, non_blocking=True)
         pred_slice = pred_emb[
             ..., stream_slice[0] : stream_slice[1]
         ]  # (B, T, d_stream)
 
         if has_active:
-            # Flatten to (N, d_stream) for active positions
             pred_active = pred_slice[active_mask]
             target_active = target_emb[active_mask]
-            # Cosine similarity loss: 1 - cos_sim (range [0, 2])
             cos_sim = F.cosine_similarity(pred_active, target_active, dim=-1)
-            cos_loss = (1.0 - cos_sim).mean()
+            raw_loss = (1.0 - cos_sim).mean()
         else:
-            cos_loss = torch.tensor(0.0, device=device)
+            raw_loss = torch.tensor(0.0, device=device)
 
-        total_loss = total_loss + weight * cos_loss
+        log_var = model.task_log_vars[task_name]
+        losses.append(raw_loss * torch.exp(-log_var) + log_var)
         if loss_dict is not None:
-            loss_dict[f"cos_{name}"] = cos_loss.item()
+            loss_dict[task_name] = raw_loss.item()
+            loss_dict[f"w_{task_name}"] = torch.exp(-log_var).item()
 
     # ---- Categorical stream losses (cross-entropy) ----
     categorical_streams = [
@@ -169,14 +173,18 @@ def compute_multi_task_loss(
         targets = batch[target_key].to(device, non_blocking=True)  # (B, T)
 
         ce_loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
+            logits.view(-1, logits.size(-1)),
             targets.reshape(-1),
             ignore_index=ignore_idx,
         )
-        total_loss = total_loss + ce_loss
+        task_name = logit_key.replace("logits_", "ce_")
+        log_var = model.task_log_vars[task_name]
+        losses.append(ce_loss * torch.exp(-log_var) + log_var)
         if loss_dict is not None:
-            loss_dict[logit_key.replace("logits_", "ce_")] = ce_loss.item()
+            loss_dict[task_name] = ce_loss.item()
+            loss_dict[f"w_{task_name}"] = torch.exp(-log_var).item()
 
+    total_loss = torch.stack(losses).sum()
     if loss_dict is not None:
         loss_dict["total"] = total_loss.item()
 
@@ -223,16 +231,22 @@ def train_one_epoch(
 
         if log_this_step and loss_dict is not None:
             cos_parts = " | ".join(
-                f"{k}: {v:.4f}" for k, v in loss_dict.items() if k.startswith("cos_")
+                f"{k}: {v:.4f}"
+                for k, v in loss_dict.items()
+                if k.startswith("cos_") and not k.startswith("w_")
             )
             ce_parts = " | ".join(
                 f"{k}: {v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
+            )
+            weight_parts = " | ".join(
+                f"{k[2:]}: {v:.3f}" for k, v in loss_dict.items() if k.startswith("w_")
             )
             header = f"Epoch {epoch} | Batch {batch_idx + 1} | LR: {scheduler.get_last_lr()[0]:.2e}"
             logger.info(header)
             logger.info("  Total: %.4f", loss_dict["total"])
             logger.info("  Cosine │ %s", cos_parts)
             logger.info("  CE     │ %s", ce_parts)
+            logger.info("  σ⁻²   │ %s", weight_parts)
 
     avg_loss = (running_loss / max(num_batches, 1)).item()
     return avg_loss
@@ -350,7 +364,9 @@ def main() -> None:
     )
 
     # Model
-    model = CausalNBATransformer(config).to(device)
+    model = CausalNBATransformer(config)
+    precompute_target_embeddings(dataset, model)
+    model = model.to(device)
     total_params = sum(p.numel() for p in model.parameters())
     logger.info("Model parameters: %s", f"{total_params:,}")
 
