@@ -23,13 +23,24 @@ def resolve_device(device_str: str) -> torch.device:
 
 @dataclass(frozen=True, slots=True)
 class TransformerConfig:
-    """All hyperparameters for the Continuous-Time Transformer."""
+    """All hyperparameters for the Continuous-Time Transformer.
+
+    d_model is inferred as the sum of all per-stream embedding dimensions.
+    """
+
+    # Per-stream embedding dimensions (concatenated to form d_model)
+    d_time_dims: int = 256
+    d_score_diff_dims: int = 128
+    d_points_total_dims: int = 128
+    d_action_dims: int = 64
+    d_player_dims: int = 128
+    d_team_dims: int = 64
+    d_sub_type_dims: int = 16
+    d_period_dims: int = 16
 
     # Architecture
-    d_model: int = 256
     n_heads: int = 8
     n_layers: int = 6
-    d_fourier: int = 64
     dropout: float = 0.1
     max_sequence_length: int = 600
     num_action_categories: int = 32
@@ -39,7 +50,9 @@ class TransformerConfig:
     num_sub_types: int = 66
     num_teams: int = 40  # 30 NBA teams + padding/unknown buffer
     num_periods: int = 8  # 1-4 regulation + up to 3 OT + padding (0)
-    d_embed_period: int = 32  # right-sized period embedding (projected to d_model)
+    d_embed_period: int = (
+        16  # right-sized period embedding (projected to d_period_dims)
+    )
 
     # Training
     batch_size: int = 32
@@ -51,6 +64,20 @@ class TransformerConfig:
 
     # Data
     cache_db_path: str = "data/nba_cache.db"
+
+    @property
+    def d_model(self) -> int:
+        """Inferred d_model = sum of all per-stream embedding dimensions."""
+        return (
+            self.d_time_dims
+            + self.d_score_diff_dims
+            + self.d_points_total_dims
+            + self.d_action_dims
+            + self.d_player_dims
+            + self.d_team_dims
+            + self.d_sub_type_dims
+            + self.d_period_dims
+        )
 
     @property
     def device(self) -> torch.device:
@@ -94,10 +121,16 @@ class TransformerConfig:
             return data_section.get(key, defaults[key])
 
         return cls(
-            d_model=_m("d_model"),
+            d_time_dims=_m("d_time_dims"),
+            d_score_diff_dims=_m("d_score_diff_dims"),
+            d_points_total_dims=_m("d_points_total_dims"),
+            d_action_dims=_m("d_action_dims"),
+            d_player_dims=_m("d_player_dims"),
+            d_team_dims=_m("d_team_dims"),
+            d_sub_type_dims=_m("d_sub_type_dims"),
+            d_period_dims=_m("d_period_dims"),
             n_heads=_m("n_heads"),
             n_layers=_m("n_layers"),
-            d_fourier=_m("d_fourier"),
             dropout=_m("dropout"),
             max_sequence_length=_m("max_sequence_length"),
             num_action_categories=_m("num_action_categories"),

@@ -19,7 +19,7 @@ class SinusoidalEncoding(nn.Module):
         half = d_fourier // 2
 
         freqs = torch.pi * torch.arange(half, dtype=torch.float32) / range_max
-        weights = torch.kaiser_window(d_fourier, beta=4.0)[-half:]
+        weights = torch.kaiser_window(d_fourier, True, 4.0)[-half:]
 
         self.register_buffer("freqs", freqs)
         self.register_buffer("weights", weights)

@@ -1,10 +1,10 @@
-"""Training script for self-supervised next-token pretraining (multi-head).
+"""Training script for self-supervised next-token pretraining (concatenated tokens).
 
-Refactored architecture:
-  - 4 categorical heads: action, sub_type, player, team
-  - 5 continuous scalar heads: game_clock, score_diff, points_total, x_legacy, y_legacy
-  - Huber loss for continuous targets (interpretable, proper gradients)
-  - No Fourier target encoding — direct scalar prediction
+Architecture:
+  - Tokens are concatenated embeddings from 8 streams
+  - The model predicts the next token's full embedding vector
+  - Sinusoidal stream slices: cosine similarity loss vs target encoding
+  - Categorical stream slices: cross-entropy via readout heads
 
 Optimized for throughput:
   - Dataset preloaded into memory (no per-sample I/O)
@@ -39,23 +39,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-
-# Categorical heads: (logit_key, target_key, ignore_index)
-CATEGORICAL_HEADS = [
-    ("logits_action", "target_actions", 31),
-    ("logits_sub_type", "target_sub_types", 65),
-    ("logits_player", "target_players", 0),
-    ("logits_team", "target_teams", 0),
-]
-
-# Continuous heads: (pred_key, target_key, importance_weight)
-CONTINUOUS_HEADS = [
-    ("pred_game_clock", "target_game_clock", 0.5),
-    ("pred_score_diff", "target_score_diff", 1.0),
-    ("pred_points_total", "target_points_total", 1.0),
-    ("pred_x_legacy", "target_x_legacy", 0.3),
-    ("pred_y_legacy", "target_y_legacy", 0.3),
-]
 
 # Input keys needed from the batch (everything except targets and padding_mask)
 INPUT_KEYS = [
@@ -104,16 +87,16 @@ def prune_old_checkpoints(
 def compute_multi_task_loss(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
+    model: CausalNBATransformer,
     device: torch.device,
     log_this_step: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float] | None]:
     """Compute the weighted multi-task loss.
 
-    Categorical heads use cross-entropy.
-    Continuous heads use Huber loss on raw scalar predictions.
+    Sinusoidal streams: cosine similarity loss (1 - cos_sim) against
+    the target sinusoidal encoding.
 
-    When log_this_step is False, skips building the loss_dict to avoid
-    GPU→CPU syncs from .item() calls.
+    Categorical streams: cross-entropy via readout heads.
 
     Returns:
         total_loss: scalar tensor for backpropagation
@@ -125,8 +108,62 @@ def compute_multi_task_loss(
     padding_mask = batch["padding_mask"].to(device, non_blocking=True)  # (B, T)
     active_mask = ~padding_mask  # True where NOT padded
 
-    # --- Categorical losses (cross-entropy) ---
-    for logit_key, target_key, ignore_idx in CATEGORICAL_HEADS:
+    pred_emb = outputs["pred_embedding"]  # (B, T, d_model)
+
+    # ---- Sinusoidal stream losses (cosine similarity) ----
+    # For each sinusoidal stream: encode the target value, extract the
+    # predicted slice, compute cosine similarity
+
+    sinusoidal_streams = [
+        ("game_clock", "target_game_clock", model.slice_time, model.time_encoding, 1.0),
+        (
+            "score_diff",
+            "target_score_diff",
+            model.slice_score_diff,
+            model.score_diff_encoding,
+            2.0,
+        ),
+        (
+            "points_total",
+            "target_points_total",
+            model.slice_points_total,
+            model.points_total_encoding,
+            2.0,
+        ),
+    ]
+
+    has_active = active_mask.any()
+
+    for name, target_key, stream_slice, encoding, weight in sinusoidal_streams:
+        target_vals = batch[target_key].to(device, non_blocking=True)  # (B, T)
+        target_emb = encoding(target_vals)  # (B, T, d_stream)
+        pred_slice = pred_emb[
+            ..., stream_slice[0] : stream_slice[1]
+        ]  # (B, T, d_stream)
+
+        if has_active:
+            # Flatten to (N, d_stream) for active positions
+            pred_active = pred_slice[active_mask]
+            target_active = target_emb[active_mask]
+            # Cosine similarity loss: 1 - cos_sim (range [0, 2])
+            cos_sim = F.cosine_similarity(pred_active, target_active, dim=-1)
+            cos_loss = (1.0 - cos_sim).mean()
+        else:
+            cos_loss = torch.tensor(0.0, device=device)
+
+        total_loss = total_loss + weight * cos_loss
+        if loss_dict is not None:
+            loss_dict[f"cos_{name}"] = cos_loss.item()
+
+    # ---- Categorical stream losses (cross-entropy) ----
+    categorical_streams = [
+        ("logits_action", "target_actions", 31),  # padding idx
+        ("logits_player", "target_players", 0),  # sentinel idx
+        ("logits_team", "target_teams", 0),  # sentinel idx
+        ("logits_sub_type", "target_sub_types", 65),  # padding idx
+    ]
+
+    for logit_key, target_key, ignore_idx in categorical_streams:
         logits = outputs[logit_key]  # (B, T, C)
         targets = batch[target_key].to(device, non_blocking=True)  # (B, T)
 
@@ -138,25 +175,6 @@ def compute_multi_task_loss(
         total_loss = total_loss + ce_loss
         if loss_dict is not None:
             loss_dict[logit_key.replace("logits_", "ce_")] = ce_loss.item()
-
-    # --- Continuous losses (Huber loss on raw scalars) ---
-    has_active = active_mask.any()
-
-    for pred_key, target_key, weight in CONTINUOUS_HEADS:
-        pred = outputs[pred_key]  # (B, T)
-        target = batch[target_key].to(device, non_blocking=True)  # (B, T)
-
-        if has_active:
-            pred_active = pred[active_mask]
-            target_active = target[active_mask]
-            huber_loss = F.huber_loss(pred_active, target_active, delta=1.0)
-        else:
-            huber_loss = torch.tensor(0.0, device=device)
-
-        total_loss = total_loss + weight * huber_loss
-        if loss_dict is not None:
-            name = target_key.replace("target_", "huber_")
-            loss_dict[name] = huber_loss.item()
 
     if loss_dict is not None:
         loss_dict["total"] = total_loss.item()
@@ -189,6 +207,7 @@ def train_one_epoch(
         loss, loss_dict = compute_multi_task_loss(
             outputs,
             batch,
+            model,
             device,
             log_this_step=log_this_step,
         )
@@ -202,17 +221,15 @@ def train_one_epoch(
         num_batches += 1
 
         if log_this_step and loss_dict is not None:
-            ce_action = loss_dict.get("ce_action", 0)
-            ce_sub = loss_dict.get("ce_sub_type", 0)
-            huber_score = loss_dict.get("huber_score_diff", 0)
             logger.info(
-                "Epoch %d | Batch %d | Total: %.4f | CE_act: %.4f | CE_sub: %.4f | Huber_score: %.4f | LR: %.2e",
+                "Epoch %d | Batch %d | Total: %.4f | cos_clk: %.4f | cos_sd: %.4f | cos_pt: %.4f | ce_act: %.4f | LR: %.2e",
                 epoch,
                 batch_idx + 1,
                 loss_dict["total"],
-                ce_action,
-                ce_sub,
-                huber_score,
+                loss_dict.get("cos_game_clock", 0),
+                loss_dict.get("cos_score_diff", 0),
+                loss_dict.get("cos_points_total", 0),
+                loss_dict.get("ce_action", 0),
                 scheduler.get_last_lr()[0],
             )
 
@@ -234,7 +251,9 @@ def evaluate(
     for batch in dataloader:
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
         outputs = model(**inputs)
-        loss, _ = compute_multi_task_loss(outputs, batch, device, log_this_step=False)
+        loss, _ = compute_multi_task_loss(
+            outputs, batch, model, device, log_this_step=False
+        )
         running_loss += loss.detach()
         num_batches += 1
 
@@ -267,6 +286,7 @@ def main() -> None:
 
     device = config.device
     logger.info("Using device: %s", device)
+    logger.info("d_model (inferred): %d", config.d_model)
 
     # Dataset (preloads all games into memory)
     dataset = NBAGameDataset(
@@ -371,10 +391,7 @@ def main() -> None:
             try:
                 load_model.load_state_dict(ckpt["model_state_dict"])
             except RuntimeError:
-                # Vocab size changed (e.g. new players from additional data).
-                # strict=False doesn't handle shape mismatches, so we
-                # manually filter mismatched keys, load the rest, then
-                # copy old weights into the new (larger) tensors.
+                # Vocab size changed or architecture mismatch
                 ckpt_state = ckpt["model_state_dict"]
                 model_state = load_model.state_dict()
                 compatible, resized = {}, []
@@ -384,7 +401,6 @@ def main() -> None:
                     else:
                         compatible[k] = v
                 load_model.load_state_dict(compatible, strict=False)
-                # Copy old weights into the leading slice of expanded params
                 for k in resized:
                     old_t = ckpt_state[k]
                     slices = tuple(slice(0, s) for s in old_t.shape)
@@ -397,12 +413,10 @@ def main() -> None:
                     )
                 logger.warning(
                     "Loaded checkpoint with resized embeddings — vocab size "
-                    "changed (checkpoint had different player/team count). "
-                    "New embedding rows keep their random initialisation. "
-                    "Optimizer state reset (momentum buffers had old shapes)."
+                    "changed. New embedding rows keep random initialisation. "
+                    "Optimizer state reset."
                 )
             else:
-                # Only restore optimizer/scheduler when shapes fully match
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             start_epoch = ckpt["epoch"]

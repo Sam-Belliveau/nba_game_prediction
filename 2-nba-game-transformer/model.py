@@ -1,15 +1,16 @@
 """Causal Continuous-Time NBA Transformer for multi-feature next-token prediction.
 
-Architecture (refactored):
-    1. Embed each event as a fused token from 7 streams:
+Architecture:
+    1. Embed each event as a concatenated token from 8 streams:
+       - Sinusoidal: game_clock, score_diff, points_total
        - Categorical: action, player, sub_type, team, period
-       - Continuous: 4 raw scalars through learned MLP
-       - Time: sinusoidal encoding of game_clock
-       + Learned positional embedding (inside fusion)
+       + Learned positional embedding (added to the concatenated token)
     2. Pass through TransformerEncoderLayers with causal mask
-    3. Output heads predict next-step values:
-       - 4 categorical heads (action, sub_type, player, team)
-       - 5 continuous scalar heads (game_clock, score_diff, points_total, x, y)
+    3. Output projection predicts the next token's full embedding vector
+       (same shape as input token = d_model)
+    4. Loss is computed per-stream slice:
+       - Cosine similarity for sinusoidal streams
+       - Cross-entropy for categorical streams (via readout heads)
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import torch
 import torch.nn as nn
 
 from config import TransformerConfig
-from fourier_features import SinusoidalTimeEncoding
+from fourier_features import SinusoidalEncoding
 from embeddings import (
     ActionEmbedding,
     PeriodEmbedding,
@@ -26,80 +27,89 @@ from embeddings import (
     SubTypeEmbedding,
     TeamEmbedding,
 )
-from fusion import TokenFusion
 
 
 class CausalNBATransformer(nn.Module):
     """Transformer encoder with causal masking for autoregressive prediction.
 
-    Output heads:
-        - Categorical: action, sub_type, player, team
-        - Continuous (raw scalars): game_clock, score_diff, points_total,
-                                     x_legacy, y_legacy
+    Tokens are formed by concatenating all embedding streams. The model
+    predicts the next token's embedding vector. During training:
+      - Sinusoidal slices are trained with cosine similarity loss
+      - Categorical slices are decoded via readout heads and trained with CE
     """
-
-    # Categorical heads: (head_name, config_attr_for_num_classes, ignore_index)
-    CATEGORICAL_HEADS: dict[str, tuple[str, int]] = {
-        "action": ("num_action_categories", 31),
-        "sub_type": ("num_sub_types", 65),
-        "player": ("num_players", -1),  # special: num_players + 1
-        "team": ("num_teams", 0),
-    }
-
-    # Continuous heads predict raw scalars
-    CONTINUOUS_HEAD_NAMES = [
-        "game_clock",
-        "score_diff",
-        "points_total",
-        "x_legacy",
-        "y_legacy",
-    ]
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.config = config
 
-        # ---- Input embedding streams ----
-        self.time_encoding = SinusoidalTimeEncoding(d_fourier=config.d_fourier)
+        # ---- Slice boundaries (for extracting stream slices from d_model) ----
+        # Order: game_clock | score_diff | points_total | action | player | team | sub_type | period
+        dims = [
+            config.d_time_dims,
+            config.d_score_diff_dims,
+            config.d_points_total_dims,
+            config.d_action_dims,
+            config.d_player_dims,
+            config.d_team_dims,
+            config.d_sub_type_dims,
+            config.d_period_dims,
+        ]
+        # Store slice start/end pairs as a list of tuples
+        boundaries = []
+        offset = 0
+        for d in dims:
+            boundaries.append((offset, offset + d))
+            offset += d
+        # Named accessors for clarity
+        self.slice_time = boundaries[0]
+        self.slice_score_diff = boundaries[1]
+        self.slice_points_total = boundaries[2]
+        self.slice_action = boundaries[3]
+        self.slice_player = boundaries[4]
+        self.slice_team = boundaries[5]
+        self.slice_sub_type = boundaries[6]
+        self.slice_period = boundaries[7]
 
-        self.action_embedding = ActionEmbedding(
-            num_categories=config.num_action_categories,
-            d_model=config.d_model,
+        # ---- Input embedding streams (each with its own width) ----
+        self.time_encoding = SinusoidalEncoding(
+            range_max=5760,
+            d_fourier=config.d_time_dims,
         )
-        self.player_embedding = PlayerEmbedding(
-            num_players=config.num_players,
-            d_model=config.d_model,
+        self.score_diff_encoding = SinusoidalEncoding(
+            range_max=100,
+            d_fourier=config.d_score_diff_dims,
         )
-        self.sub_type_embedding = SubTypeEmbedding(
-            num_sub_types=config.num_sub_types,
-            d_model=config.d_model,
+        self.points_total_encoding = SinusoidalEncoding(
+            range_max=500,
+            d_fourier=config.d_points_total_dims,
         )
-        self.team_embedding = TeamEmbedding(
-            num_teams=config.num_teams,
-            d_model=config.d_model,
+
+        self.action_embedding = nn.Embedding(
+            num_embeddings=config.num_action_categories,
+            embedding_dim=config.d_action_dims,
         )
+        self.player_embedding = nn.Embedding(
+            num_embeddings=config.num_players,
+            embedding_dim=config.d_player_dims,
+        )
+        self.team_embedding = nn.Embedding(
+            num_embeddings=config.num_teams,
+            embedding_dim=config.d_team_dims,
+        )
+        self.sub_type_embedding = nn.Embedding(
+            num_embeddings=config.num_sub_types,
+            embedding_dim=config.d_sub_type_dims,
+        )
+        # Period: bottleneck embedding projected up
         self.period_embedding = PeriodEmbedding(
             num_periods=config.num_periods,
-            d_model=config.d_model,
+            d_model=config.d_period_dims,
             d_embed=config.d_embed_period,
         )
 
-        # ---- Continuous features: learned MLP projection ----
-        # 4 raw continuous inputs: score_diff, points_total, x_legacy, y_legacy
-        self.continuous_mlp = nn.Sequential(
-            nn.Linear(4, config.d_model),
-            nn.LayerNorm(config.d_model),
-            nn.GELU(),
-            nn.Linear(config.d_model, config.d_model),
-        )
-
-        # ---- Fusion (includes positional embedding) ----
-        self.token_fusion = TokenFusion(
-            d_fourier=config.d_fourier,
-            d_model=config.d_model,
-            max_sequence_length=config.max_sequence_length,
-            dropout=config.dropout,
-        )
+        # ---- Pre-transformer LayerNorm + Dropout ----
+        self.input_norm = nn.LayerNorm(config.d_model)
+        self.input_dropout = nn.Dropout(config.dropout)
 
         # ---- Transformer encoder ----
         encoder_layer = nn.TransformerEncoderLayer(
@@ -117,21 +127,19 @@ class CausalNBATransformer(nn.Module):
             enable_nested_tensor=False,
         )
 
+        # ---- Output projection: hidden → predicted next-token embedding ----
+        self.output_projection = nn.Linear(config.d_model, config.d_model)
+
         # ---- Pre-head dropout ----
         self.head_dropout = nn.Dropout(config.dropout)
 
-        # ---- Output heads (categorical) ----
-        self.head_action = nn.Linear(config.d_model, config.num_action_categories)
-        self.head_sub_type = nn.Linear(config.d_model, config.num_sub_types)
-        self.head_player = nn.Linear(config.d_model, config.num_players + 1)
-        self.head_team = nn.Linear(config.d_model, config.num_teams)
-
-        # ---- Output heads (continuous — raw scalar predictions) ----
-        self.head_game_clock = nn.Linear(config.d_model, 1)
-        self.head_score_diff = nn.Linear(config.d_model, 1)
-        self.head_points_total = nn.Linear(config.d_model, 1)
-        self.head_x_legacy = nn.Linear(config.d_model, 1)
-        self.head_y_legacy = nn.Linear(config.d_model, 1)
+        # ---- Categorical readout heads (slice of output → class logits) ----
+        self.readout_action = nn.Linear(
+            config.d_action_dims, config.num_action_categories
+        )
+        self.readout_player = nn.Linear(config.d_player_dims, config.num_players + 1)
+        self.readout_team = nn.Linear(config.d_team_dims, config.num_teams)
+        self.readout_sub_type = nn.Linear(config.d_sub_type_dims, config.num_sub_types)
 
         # ---- Causal mask cache ----
         self._cached_causal_mask: torch.Tensor | None = None
@@ -150,6 +158,12 @@ class CausalNBATransformer(nn.Module):
             )
             self._cached_mask_len = sequence_length
         return self._cached_causal_mask
+
+    def _extract_slice(
+        self, tensor: torch.Tensor, stream_slice: tuple[int, int]
+    ) -> torch.Tensor:
+        """Extract a stream slice from the last dimension of a tensor."""
+        return tensor[..., stream_slice[0] : stream_slice[1]]
 
     def forward(
         self,
@@ -176,45 +190,50 @@ class CausalNBATransformer(nn.Module):
             period_ids:       (B, T) long  — period number
             sub_type_ids:     (B, T) long  — SubTypeCategory indices
             team_ids:         (B, T) long  — team ID (vocab-mapped)
-            x_legacy:         (B, T) float — shot x coordinate
-            y_legacy:         (B, T) float — shot y coordinate
+            x_legacy:         (B, T) float — (unused, kept for API compat)
+            y_legacy:         (B, T) float — (unused, kept for API compat)
             points_total:     (B, T) float — running point total
             padding_mask:     (B, T) bool  — True for padded positions
             **kwargs:         ignored (allows passing target_ keys without error)
 
         Returns:
             Dictionary with keys:
-                'logits_action', 'logits_sub_type', 'logits_player', 'logits_team',
-                'pred_game_clock', 'pred_score_diff', 'pred_points_total',
-                'pred_x_legacy', 'pred_y_legacy',
-                'hidden_states'
+                'pred_embedding':     (B, T, d_model) — predicted next-token emb
+                'logits_action':      (B, T, num_actions)
+                'logits_player':      (B, T, num_players+1)
+                'logits_team':        (B, T, num_teams)
+                'logits_sub_type':    (B, T, num_sub_types)
+                'hidden_states':      (B, T, d_model)
         """
         B, T = game_clock.shape
 
-        # ---- Embed each stream ----
-        time_emb = self.time_encoding(game_clock)
-        action_emb = self.action_embedding(action_ids)
-        player_emb = self.player_embedding(player_ids)
-        sub_type_emb = self.sub_type_embedding(sub_type_ids)
-        team_emb = self.team_embedding(team_ids)
-        period_emb = self.period_embedding(period_ids)
+        # ---- Embed each stream at its own width ----
+        time_emb = self.time_encoding(game_clock)  # (B, T, d_time)
+        score_diff_emb = self.score_diff_encoding(score_diff)  # (B, T, d_score_diff)
+        points_total_emb = self.points_total_encoding(points_total)  # (B, T, d_pts)
+        action_emb = self.action_embedding(action_ids)  # (B, T, d_action)
+        player_emb = self.player_embedding(player_ids)  # (B, T, d_player)
+        team_emb = self.team_embedding(team_ids)  # (B, T, d_team)
+        sub_type_emb = self.sub_type_embedding(sub_type_ids)  # (B, T, d_sub_type)
+        period_emb = self.period_embedding(period_ids)  # (B, T, d_period)
 
-        # Stack continuous features and project through MLP
-        continuous_stack = torch.stack(
-            [score_diff, points_total, x_legacy, y_legacy], dim=-1
-        )  # (B, T, 4)
-        continuous_emb = self.continuous_mlp(continuous_stack)  # (B, T, d_model)
-
-        # ---- Fuse into token sequence (additive, includes position) ----
-        tokens = self.token_fusion(
-            time_emb,
-            action_emb,
-            player_emb,
-            sub_type_emb,
-            team_emb,
-            period_emb,
-            continuous_emb,
+        # ---- Concatenate all streams → (B, T, d_model) ----
+        tokens = torch.cat(
+            [
+                time_emb,
+                score_diff_emb,
+                points_total_emb,
+                action_emb,
+                player_emb,
+                team_emb,
+                sub_type_emb,
+                period_emb,
+            ],
+            dim=-1,
         )
+
+        # ---- LayerNorm + Dropout ----
+        tokens = self.input_dropout(self.input_norm(tokens))
 
         # ---- Causal mask ----
         causal_mask = self._get_causal_mask(T, device=tokens.device)
@@ -226,21 +245,21 @@ class CausalNBATransformer(nn.Module):
             src_key_padding_mask=padding_mask,
         )
 
-        # ---- Apply dropout before heads ----
+        # ---- Output projection → predicted next-token embedding ----
         h = self.head_dropout(hidden_states)
+        pred_embedding = self.output_projection(h)  # (B, T, d_model)
 
-        # ---- Output heads ----
+        # ---- Categorical readout heads (from relevant slices) ----
+        action_slice = self._extract_slice(pred_embedding, self.slice_action)
+        player_slice = self._extract_slice(pred_embedding, self.slice_player)
+        team_slice = self._extract_slice(pred_embedding, self.slice_team)
+        sub_type_slice = self._extract_slice(pred_embedding, self.slice_sub_type)
+
         return {
-            # Categorical
-            "logits_action": self.head_action(h),
-            "logits_sub_type": self.head_sub_type(h),
-            "logits_player": self.head_player(h),
-            "logits_team": self.head_team(h),
-            # Continuous (raw scalar predictions)
-            "pred_game_clock": self.head_game_clock(h).squeeze(-1),
-            "pred_score_diff": self.head_score_diff(h).squeeze(-1),
-            "pred_points_total": self.head_points_total(h).squeeze(-1),
-            "pred_x_legacy": self.head_x_legacy(h).squeeze(-1),
-            "pred_y_legacy": self.head_y_legacy(h).squeeze(-1),
+            "pred_embedding": pred_embedding,
+            "logits_action": self.readout_action(action_slice),
+            "logits_player": self.readout_player(player_slice),
+            "logits_team": self.readout_team(team_slice),
+            "logits_sub_type": self.readout_sub_type(sub_type_slice),
             "hidden_states": hidden_states,
         }

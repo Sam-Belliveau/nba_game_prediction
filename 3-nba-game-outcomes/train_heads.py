@@ -5,8 +5,9 @@ and trains the Win Probability and Player Points PMF heads on
 historical game outcomes.
 
 Usage:
-    python train_heads.py --checkpoint ../checkpoints/base_model_final.pt
-    python train_heads.py --checkpoint ../checkpoints/base_model_final.pt --epochs 20
+    python train_heads.py                          # auto-finds latest checkpoint
+    python train_heads.py --checkpoint path/to.pt  # explicit checkpoint
+    python train_heads.py --epochs 20
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import logging
 import pathlib
+import re
 import sys
 import time
 
@@ -28,7 +30,7 @@ TRANSFORMER_DIR = (
 if str(TRANSFORMER_DIR) not in sys.path:
     sys.path.insert(0, str(TRANSFORMER_DIR))
 
-from config import TransformerConfig, resolve_device
+from config import TransformerConfig, resolve_device, PROJECT_ROOT
 from dataset import NBAGameDataset
 from model import CausalNBATransformer
 from heads import WinProbabilityHead, PlayerPointsPMFHead
@@ -38,6 +40,47 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+def find_latest_checkpoint(checkpoint_dir: pathlib.Path) -> pathlib.Path | None:
+    """Scan checkpoint_dir for base_model_epoch_*.pt and return the latest."""
+    best_epoch = -1
+    best_path: pathlib.Path | None = None
+    pattern = re.compile(r"base_model_epoch_(\d+)\.pt$")
+    for p in checkpoint_dir.glob("base_model_epoch_*.pt"):
+        m = pattern.search(p.name)
+        if m:
+            epoch = int(m.group(1))
+            if epoch > best_epoch:
+                best_epoch = epoch
+                best_path = p
+    return best_path
+
+
+def resolve_checkpoint(explicit_path: str | None) -> pathlib.Path:
+    """Return an explicit checkpoint path, or auto-discover the latest one."""
+    if explicit_path is not None:
+        p = pathlib.Path(explicit_path)
+        if not p.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {p}")
+        return p
+
+    # Auto-discover from default checkpoint dir
+    config = TransformerConfig.from_yaml()
+    checkpoint_dir = config.resolved_checkpoint_dir
+    latest = find_latest_checkpoint(checkpoint_dir)
+    if latest is not None:
+        return latest
+
+    # Fall back to base_model_final.pt
+    final = checkpoint_dir / "base_model_final.pt"
+    if final.exists():
+        return final
+
+    raise FileNotFoundError(
+        f"No checkpoints found in {checkpoint_dir}. "
+        "Train the base model first or pass --checkpoint explicitly."
+    )
 
 
 def load_base_model(
@@ -60,7 +103,12 @@ def load_base_model(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train value heads")
-    parser.add_argument("--checkpoint", type=str, required=True)
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Path to base model checkpoint (auto-discovers latest if omitted)",
+    )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -71,8 +119,12 @@ def main() -> None:
     device = resolve_device(args.device)
     logger.info("Using device: %s", device)
 
+    # Resolve checkpoint (auto-discover latest if not specified)
+    checkpoint_path = resolve_checkpoint(args.checkpoint)
+    logger.info("Using checkpoint: %s", checkpoint_path)
+
     # Load frozen base model
-    base_model, config = load_base_model(pathlib.Path(args.checkpoint), device)
+    base_model, config = load_base_model(checkpoint_path, device)
 
     # Create value heads
     win_head = WinProbabilityHead(d_model=config.d_model).to(device)
@@ -114,23 +166,30 @@ def main() -> None:
         epoch_points_loss = 0.0
         num_batches = 0
 
+        # Input keys needed by the base model
+        input_keys = [
+            "game_clock",
+            "action_ids",
+            "player_ids",
+            "score_diff",
+            "period_ids",
+            "sub_type_ids",
+            "team_ids",
+            "x_legacy",
+            "y_legacy",
+            "points_total",
+            "padding_mask",
+        ]
+
         for batch in dataloader:
-            game_clock = batch["game_clock"].to(device)
-            action_ids = batch["action_ids"].to(device)
-            player_ids = batch["player_ids"].to(device)
-            score_diff = batch["score_diff"].to(device)
-            padding_mask = batch["padding_mask"].to(device)
+            inputs = {k: batch[k].to(device) for k in input_keys}
 
             with torch.no_grad():
-                _, hidden_states = base_model(
-                    game_clock=game_clock,
-                    action_ids=action_ids,
-                    player_ids=player_ids,
-                    score_diff=score_diff,
-                    padding_mask=padding_mask,
-                )
+                outputs = base_model(**inputs)
+                hidden_states = outputs["hidden_states"]
 
             # Use the last non-padded hidden state for each sequence
+            padding_mask = inputs["padding_mask"]
             seq_lengths = (~padding_mask).sum(dim=1) - 1
             seq_lengths = seq_lengths.clamp(min=0)
             last_hidden = hidden_states[
@@ -139,6 +198,7 @@ def main() -> None:
             ]
 
             # Win probability: target is 1 if home team wins (score_diff > 0 at end)
+            score_diff = inputs["score_diff"]
             final_score_diff = score_diff[
                 torch.arange(score_diff.size(0), device=device),
                 seq_lengths,
