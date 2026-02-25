@@ -282,6 +282,7 @@ class NBAGameDataset(Dataset):
                 "target_players": torch.tensor(player_ids[tl], dtype=torch.long),
                 "target_teams": torch.tensor(team_ids[tl], dtype=torch.long),
                 "target_sub_types": torch.tensor(sub_types[tl], dtype=torch.long),
+                "target_periods": torch.tensor(periods[tl], dtype=torch.long),
                 "target_game_clock": torch.tensor(game_clock[tl], dtype=torch.float32),
                 "target_score_diff": torch.tensor(score_diff[tl], dtype=torch.float32),
                 "target_points_total": torch.tensor(

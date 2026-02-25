@@ -161,6 +161,7 @@ def compute_multi_task_loss(
         ("logits_player", "target_players", 0),  # sentinel idx
         ("logits_team", "target_teams", 0),  # sentinel idx
         ("logits_sub_type", "target_sub_types", 65),  # padding idx
+        ("logits_period", "target_periods", 0),  # padding idx
     ]
 
     for logit_key, target_key, ignore_idx in categorical_streams:
@@ -221,17 +222,17 @@ def train_one_epoch(
         num_batches += 1
 
         if log_this_step and loss_dict is not None:
-            logger.info(
-                "Epoch %d | Batch %d | Total: %.4f | cos_clk: %.4f | cos_sd: %.4f | cos_pt: %.4f | ce_act: %.4f | LR: %.2e",
-                epoch,
-                batch_idx + 1,
-                loss_dict["total"],
-                loss_dict.get("cos_game_clock", 0),
-                loss_dict.get("cos_score_diff", 0),
-                loss_dict.get("cos_points_total", 0),
-                loss_dict.get("ce_action", 0),
-                scheduler.get_last_lr()[0],
+            cos_parts = " | ".join(
+                f"{k}: {v:.4f}" for k, v in loss_dict.items() if k.startswith("cos_")
             )
+            ce_parts = " | ".join(
+                f"{k}: {v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
+            )
+            header = f"Epoch {epoch} | Batch {batch_idx + 1} | LR: {scheduler.get_last_lr()[0]:.2e}"
+            logger.info(header)
+            logger.info("  Total: %.4f", loss_dict["total"])
+            logger.info("  Cosine │ %s", cos_parts)
+            logger.info("  CE     │ %s", ce_parts)
 
     avg_loss = (running_loss / max(num_batches, 1)).item()
     return avg_loss

@@ -140,6 +140,7 @@ class CausalNBATransformer(nn.Module):
         self.readout_player = nn.Linear(config.d_player_dims, config.num_players + 1)
         self.readout_team = nn.Linear(config.d_team_dims, config.num_teams)
         self.readout_sub_type = nn.Linear(config.d_sub_type_dims, config.num_sub_types)
+        self.readout_period = nn.Linear(config.d_period_dims, config.num_periods)
 
         # ---- Causal mask cache ----
         self._cached_causal_mask: torch.Tensor | None = None
@@ -254,6 +255,7 @@ class CausalNBATransformer(nn.Module):
         player_slice = self._extract_slice(pred_embedding, self.slice_player)
         team_slice = self._extract_slice(pred_embedding, self.slice_team)
         sub_type_slice = self._extract_slice(pred_embedding, self.slice_sub_type)
+        period_slice = self._extract_slice(pred_embedding, self.slice_period)
 
         return {
             "pred_embedding": pred_embedding,
@@ -261,5 +263,6 @@ class CausalNBATransformer(nn.Module):
             "logits_player": self.readout_player(player_slice),
             "logits_team": self.readout_team(team_slice),
             "logits_sub_type": self.readout_sub_type(sub_type_slice),
+            "logits_period": self.readout_period(period_slice),
             "hidden_states": hidden_states,
         }
