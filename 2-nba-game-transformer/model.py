@@ -142,22 +142,6 @@ class CausalNBATransformer(nn.Module):
         self.readout_sub_type = nn.Linear(config.d_sub_type_dims, config.num_sub_types)
         self.readout_period = nn.Linear(config.d_period_dims, config.num_periods)
 
-        # ---- Uncertainty weighting (Kendall et al. 2018) ----
-        # Learnable log-variance per task for automatic loss balancing.
-        # Each task's loss is scaled by exp(-log_var) with a log_var regulariser.
-        self.task_log_vars = nn.ParameterDict(
-            {
-                "cos_game_clock": nn.Parameter(torch.zeros(1)),
-                "cos_score_diff": nn.Parameter(torch.zeros(1)),
-                "cos_points_total": nn.Parameter(torch.zeros(1)),
-                "ce_action": nn.Parameter(torch.zeros(1)),
-                "ce_player": nn.Parameter(torch.zeros(1)),
-                "ce_team": nn.Parameter(torch.zeros(1)),
-                "ce_sub_type": nn.Parameter(torch.zeros(1)),
-                "ce_period": nn.Parameter(torch.zeros(1)),
-            }
-        )
-
         # ---- Causal mask cache ----
         self._cached_causal_mask: torch.Tensor | None = None
         self._cached_mask_len: int = -1

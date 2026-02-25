@@ -105,86 +105,104 @@ def precompute_target_embeddings(
     logger.info("Precomputed sinusoidal target embeddings for %d samples", len(dataset))
 
 
+TASK_NAMES = [
+    "cos_clock",
+    "cos_score",
+    "cos_pts",
+    "ce_action",
+    "ce_player",
+    "ce_team",
+    "ce_sub_type",
+    "ce_period",
+]
+
+
 def compute_multi_task_loss(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
     model: CausalNBATransformer,
     device: torch.device,
+    loss_ema: dict[str, float],
+    ema_decay: float,
     log_this_step: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float] | None]:
-    """Compute the uncertainty-weighted multi-task loss (Kendall et al. 2018).
+    """Compute the EMA-normalised multi-task loss.
 
-    Each task's raw loss is scaled by a learned precision exp(-log_var)
-    with a log_var regulariser to prevent any task from being ignored.
+    Each task's raw loss is divided by its exponential moving average,
+    so every task contributes roughly 1.0 to the total regardless of
+    its natural scale.  The EMA dict is updated in-place.
 
     Returns:
         total_loss: scalar tensor for backpropagation
         loss_dict: per-head losses (only when log_this_step is True)
     """
-    losses: list[torch.Tensor] = []
+    raw_losses: list[tuple[str, torch.Tensor]] = []
     loss_dict: dict[str, float] | None = {} if log_this_step else None
 
-    padding_mask = batch["padding_mask"].to(device, non_blocking=True)  # (B, T)
-    active_mask = ~padding_mask  # True where NOT padded
-
+    padding_mask = batch["padding_mask"].to(device, non_blocking=True)
+    active_mask = ~padding_mask
     pred_emb = outputs["pred_embedding"]  # (B, T, d_model)
 
     # ---- Sinusoidal stream losses (cosine similarity) ----
-    # Target embeddings are precomputed in the dataset (deterministic sin/cos).
     sinusoidal_streams = [
-        ("cos_game_clock", "target_game_clock_emb", model.slice_time),
-        ("cos_score_diff", "target_score_diff_emb", model.slice_score_diff),
-        ("cos_points_total", "target_points_total_emb", model.slice_points_total),
+        ("cos_clock", "target_game_clock_emb", model.slice_time),
+        ("cos_score", "target_score_diff_emb", model.slice_score_diff),
+        ("cos_pts", "target_points_total_emb", model.slice_points_total),
     ]
 
     has_active = active_mask.any()
 
-    for task_name, target_emb_key, stream_slice in sinusoidal_streams:
-        target_emb = batch[target_emb_key].to(device, non_blocking=True)
-        pred_slice = pred_emb[
-            ..., stream_slice[0] : stream_slice[1]
-        ]  # (B, T, d_stream)
+    for name, target_key, stream_slice in sinusoidal_streams:
+        target_emb = batch[target_key].to(device, non_blocking=True)
+        pred_slice = pred_emb[..., stream_slice[0] : stream_slice[1]]
 
         if has_active:
-            pred_active = pred_slice[active_mask]
-            target_active = target_emb[active_mask]
-            cos_sim = F.cosine_similarity(pred_active, target_active, dim=-1)
+            cos_sim = F.cosine_similarity(
+                pred_slice[active_mask],
+                target_emb[active_mask],
+                dim=-1,
+            )
             raw_loss = (1.0 - cos_sim).mean()
         else:
             raw_loss = torch.tensor(0.0, device=device)
 
-        log_var = model.task_log_vars[task_name]
-        losses.append(raw_loss * torch.exp(-log_var) + log_var)
-        if loss_dict is not None:
-            loss_dict[task_name] = raw_loss.item()
-            loss_dict[f"w_{task_name}"] = torch.exp(-log_var).item()
+        raw_losses.append((name, raw_loss))
 
     # ---- Categorical stream losses (cross-entropy) ----
     categorical_streams = [
-        ("logits_action", "target_actions", 31),  # padding idx
-        ("logits_player", "target_players", 0),  # sentinel idx
-        ("logits_team", "target_teams", 0),  # sentinel idx
-        ("logits_sub_type", "target_sub_types", 65),  # padding idx
-        ("logits_period", "target_periods", 0),  # padding idx
+        ("ce_action", "logits_action", "target_actions", 31),
+        ("ce_player", "logits_player", "target_players", 0),
+        ("ce_team", "logits_team", "target_teams", 0),
+        ("ce_sub_type", "logits_sub_type", "target_sub_types", 65),
+        ("ce_period", "logits_period", "target_periods", 0),
     ]
 
-    for logit_key, target_key, ignore_idx in categorical_streams:
-        logits = outputs[logit_key]  # (B, T, C)
-        targets = batch[target_key].to(device, non_blocking=True)  # (B, T)
-
+    for name, logit_key, target_key, ignore_idx in categorical_streams:
+        logits = outputs[logit_key]
+        targets = batch[target_key].to(device, non_blocking=True)
         ce_loss = F.cross_entropy(
             logits.view(-1, logits.size(-1)),
             targets.reshape(-1),
             ignore_index=ignore_idx,
         )
-        task_name = logit_key.replace("logits_", "ce_")
-        log_var = model.task_log_vars[task_name]
-        losses.append(ce_loss * torch.exp(-log_var) + log_var)
-        if loss_dict is not None:
-            loss_dict[task_name] = ce_loss.item()
-            loss_dict[f"w_{task_name}"] = torch.exp(-log_var).item()
+        raw_losses.append((name, ce_loss))
 
-    total_loss = torch.stack(losses).sum()
+    # ---- EMA-normalise and sum ----
+    weighted_parts: list[torch.Tensor] = []
+    for name, raw in raw_losses:
+        val = raw.detach().item()
+        # Update EMA (first step seeds with the raw value)
+        if name not in loss_ema:
+            loss_ema[name] = val
+        else:
+            loss_ema[name] = ema_decay * loss_ema[name] + (1 - ema_decay) * val
+        # Normalise: divide by EMA so each task ≈ 1.0
+        scale = max(loss_ema[name], 1e-8)
+        weighted_parts.append(raw / scale)
+        if loss_dict is not None:
+            loss_dict[name] = val
+
+    total_loss = torch.stack(weighted_parts).sum()
     if loss_dict is not None:
         loss_dict["total"] = total_loss.item()
 
@@ -198,6 +216,8 @@ def train_one_epoch(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     device: torch.device,
     epoch: int,
+    loss_ema: dict[str, float],
+    ema_decay: float,
     log_interval: int = 10,
 ) -> float:
     model.train()
@@ -205,19 +225,19 @@ def train_one_epoch(
     num_batches = 0
 
     for batch_idx, batch in enumerate(dataloader):
-        # Move inputs to device (non_blocking for async transfer)
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
 
         optimizer.zero_grad(set_to_none=True)
         outputs = model(**inputs)
 
-        # Only build loss_dict on log steps (avoids GPU→CPU sync every batch)
         log_this_step = (batch_idx + 1) % log_interval == 0
         loss, loss_dict = compute_multi_task_loss(
             outputs,
             batch,
             model,
             device,
+            loss_ema,
+            ema_decay,
             log_this_step=log_this_step,
         )
 
@@ -230,23 +250,30 @@ def train_one_epoch(
         num_batches += 1
 
         if log_this_step and loss_dict is not None:
-            cos_parts = " | ".join(
-                f"{k}: {v:.4f}"
-                for k, v in loss_dict.items()
-                if k.startswith("cos_") and not k.startswith("w_")
+            lr = scheduler.get_last_lr()[0]
+            logger.info(
+                "E%d B%d LR=%.1e | total=%.3f",
+                epoch,
+                batch_idx + 1,
+                lr,
+                loss_dict["total"],
             )
-            ce_parts = " | ".join(
-                f"{k}: {v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
+            cos = " | ".join(
+                f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("cos_")
             )
-            weight_parts = " | ".join(
-                f"{k[2:]}: {v:.3f}" for k, v in loss_dict.items() if k.startswith("w_")
+            ce = " | ".join(
+                f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
             )
-            header = f"Epoch {epoch} | Batch {batch_idx + 1} | LR: {scheduler.get_last_lr()[0]:.2e}"
-            logger.info(header)
-            logger.info("  Total: %.4f", loss_dict["total"])
-            logger.info("  Cosine │ %s", cos_parts)
-            logger.info("  CE     │ %s", ce_parts)
-            logger.info("  σ⁻²   │ %s", weight_parts)
+            ema_cos = " | ".join(
+                f"{k}={loss_ema[k]:.4f}" for k in TASK_NAMES if k.startswith("cos_")
+            )
+            ema_ce = " | ".join(
+                f"{k}={loss_ema[k]:.4f}" for k in TASK_NAMES if k.startswith("ce_")
+            )
+            logger.info("     cos: %s", cos)
+            logger.info(" ema cos: %s", ema_cos)
+            logger.info("      ce: %s", ce)
+            logger.info(" ema  ce: %s", ema_ce)
 
     avg_loss = (running_loss / max(num_batches, 1)).item()
     return avg_loss
@@ -257,17 +284,27 @@ def evaluate(
     model: CausalNBATransformer,
     dataloader: DataLoader,
     device: torch.device,
+    loss_ema: dict[str, float],
+    ema_decay: float,
 ) -> float:
     """Run a no-grad forward pass over the validation set and return avg loss."""
     model.eval()
     running_loss = torch.tensor(0.0, device=device)
     num_batches = 0
+    # Use a copy so validation doesn't mutate the training EMA
+    val_ema = dict(loss_ema)
 
     for batch in dataloader:
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
         outputs = model(**inputs)
         loss, _ = compute_multi_task_loss(
-            outputs, batch, model, device, log_this_step=False
+            outputs,
+            batch,
+            model,
+            device,
+            val_ema,
+            ema_decay,
+            log_this_step=False,
         )
         running_loss += loss.detach()
         num_batches += 1
@@ -434,12 +471,20 @@ def main() -> None:
                     "Optimizer state reset."
                 )
             else:
-                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+                try:
+                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                    scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+                except (ValueError, KeyError):
+                    logger.warning(
+                        "Optimizer param groups changed — resetting optimizer/scheduler state."
+                    )
             start_epoch = ckpt["epoch"]
             logger.info(
                 "Resumed at epoch %d (loss was %.4f)", start_epoch, ckpt["loss"]
             )
+
+    # EMA state for loss normalisation (persists across epochs)
+    loss_ema: dict[str, float] = {}
 
     # Training loop
     for epoch in range(start_epoch + 1, config.epochs + 1):
@@ -451,11 +496,19 @@ def main() -> None:
             scheduler,
             device,
             epoch,
+            loss_ema,
+            config.loss_ema_decay,
         )
         epoch_time = time.monotonic() - epoch_start
 
         # Validation
-        val_loss = evaluate(model, val_loader, device)
+        val_loss = evaluate(
+            model,
+            val_loader,
+            device,
+            loss_ema,
+            config.loss_ema_decay,
+        )
 
         logger.info(
             "Epoch %d/%d | Train Loss: %.4f | Val Loss: %.4f | Time: %.1fs",

@@ -58,6 +58,7 @@ class TransformerConfig:
     batch_size: int = 32
     learning_rate: float = 3e-4
     weight_decay: float = 0.01
+    loss_ema_decay: float = 0.99
     epochs: int = 50
     device_str: str = "auto"
     checkpoint_dir: str = "checkpoints"
@@ -142,6 +143,7 @@ class TransformerConfig:
             batch_size=_t("batch_size"),
             learning_rate=_t("learning_rate"),
             weight_decay=_t("weight_decay"),
+            loss_ema_decay=_t("loss_ema_decay"),
             epochs=_t("epochs"),
             device_str=_t("device_str", yaml_key="device"),
             checkpoint_dir=_t("checkpoint_dir"),
