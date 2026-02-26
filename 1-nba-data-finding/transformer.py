@@ -201,9 +201,13 @@ class EventTransformer:
                 raw_home = row.get("scoreHome")
                 raw_away = row.get("scoreAway")
                 if raw_home is not None and str(raw_home).strip():
-                    running_home_score = _safe_int(raw_home)
+                    parsed = _safe_int(raw_home)
+                    if parsed > 0:
+                        running_home_score = parsed
                 if raw_away is not None and str(raw_away).strip():
-                    running_away_score = _safe_int(raw_away)
+                    parsed = _safe_int(raw_away)
+                    if parsed > 0:
+                        running_away_score = parsed
 
                 home_score = running_home_score
                 away_score = running_away_score

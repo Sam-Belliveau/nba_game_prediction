@@ -185,6 +185,167 @@ class TestGameCache:
         assert meta.home_team_abbreviation == "BOS"
         assert meta.away_score_final == 105
 
+    def test_score_bug_detection_finds_single_score_regression(
+        self, temp_cache: GameCache
+    ) -> None:
+        """Detection should catch games where only one score drops."""
+        meta = GameMetadata(
+            game_id="BUG001",
+            season="2024-25",
+            game_date="2024-10-22",
+            home_team_id=1,
+            away_team_id=2,
+            home_team_abbreviation="AAA",
+            away_team_abbreviation="BBB",
+            home_score_final=10,
+            away_score_final=10,
+        )
+        events = [
+            PlayByPlayEvent(
+                game_id="BUG001",
+                event_number=1,
+                period=1,
+                game_clock_seconds=0.0,
+                action_category=ActionCategory.FIELD_GOAL_MADE,
+                player1_id=0,
+                player2_id=0,
+                player3_id=0,
+                player_name="",
+                team_tricode="",
+                description="",
+                home_score=2,
+                away_score=0,
+                score_differential=2,
+            ),
+            PlayByPlayEvent(
+                game_id="BUG001",
+                event_number=2,
+                period=1,
+                game_clock_seconds=10.0,
+                action_category=ActionCategory.DEFENSIVE_REBOUND,
+                player1_id=0,
+                player2_id=0,
+                player3_id=0,
+                player_name="",
+                team_tricode="",
+                description="",
+                # home drops to 0 but away stays — old query missed this
+                home_score=0,
+                away_score=0,
+                score_differential=0,
+            ),
+            PlayByPlayEvent(
+                game_id="BUG001",
+                event_number=3,
+                period=1,
+                game_clock_seconds=20.0,
+                action_category=ActionCategory.FIELD_GOAL_MADE,
+                player1_id=0,
+                player2_id=0,
+                player3_id=0,
+                player_name="",
+                team_tricode="",
+                description="",
+                home_score=4,
+                away_score=2,
+                score_differential=2,
+            ),
+        ]
+        temp_cache.insert_game(meta, events)
+        bug_ids = temp_cache.get_score_bug_game_ids()
+        assert "BUG001" in bug_ids
+
+    def test_score_bug_detection_skips_healthy_game(
+        self,
+        temp_cache: GameCache,
+        sample_metadata: GameMetadata,
+        sample_events: list[PlayByPlayEvent],
+    ) -> None:
+        """A monotonically non-decreasing game should not be flagged."""
+        temp_cache.insert_game(sample_metadata, sample_events)
+        bug_ids = temp_cache.get_score_bug_game_ids()
+        assert "0022400001" not in bug_ids
+
+    def test_repair_makes_scores_monotonic(self, temp_cache: GameCache) -> None:
+        """After repair, all scores should be monotonically non-decreasing."""
+        meta = GameMetadata(
+            game_id="BUG002",
+            season="2024-25",
+            game_date="2024-10-22",
+            home_team_id=1,
+            away_team_id=2,
+            home_team_abbreviation="AAA",
+            away_team_abbreviation="BBB",
+            home_score_final=10,
+            away_score_final=10,
+        )
+        events = [
+            PlayByPlayEvent(
+                game_id="BUG002",
+                event_number=1,
+                period=1,
+                game_clock_seconds=0.0,
+                action_category=ActionCategory.FIELD_GOAL_MADE,
+                player1_id=0,
+                player2_id=0,
+                player3_id=0,
+                player_name="",
+                team_tricode="",
+                description="",
+                home_score=2,
+                away_score=3,
+                score_differential=-1,
+            ),
+            PlayByPlayEvent(
+                game_id="BUG002",
+                event_number=2,
+                period=1,
+                game_clock_seconds=10.0,
+                action_category=ActionCategory.DEFENSIVE_REBOUND,
+                player1_id=0,
+                player2_id=0,
+                player3_id=0,
+                player_name="",
+                team_tricode="",
+                description="",
+                home_score=0,
+                away_score=0,
+                score_differential=0,
+            ),
+            PlayByPlayEvent(
+                game_id="BUG002",
+                event_number=3,
+                period=1,
+                game_clock_seconds=20.0,
+                action_category=ActionCategory.FIELD_GOAL_MADE,
+                player1_id=0,
+                player2_id=0,
+                player3_id=0,
+                player_name="",
+                team_tricode="",
+                description="",
+                home_score=5,
+                away_score=3,
+                score_differential=2,
+            ),
+        ]
+        temp_cache.insert_game(meta, events)
+
+        repaired = temp_cache.repair_score_carry_forward(["BUG002"])
+        assert repaired == 1
+
+        fixed = temp_cache.get_events("BUG002")
+        for i in range(1, len(fixed)):
+            assert fixed[i].home_score >= fixed[i - 1].home_score, (
+                f"home_score not monotonic at event {fixed[i].event_number}"
+            )
+            assert fixed[i].away_score >= fixed[i - 1].away_score, (
+                f"away_score not monotonic at event {fixed[i].event_number}"
+            )
+
+        # Should no longer be flagged
+        assert "BUG002" not in temp_cache.get_score_bug_game_ids()
+
 
 # =====================================================================
 # Event Transformer Tests
@@ -295,6 +456,50 @@ class TestEventTransformer:
 
         # Event 3: Made Shot — score goes to 4-0
         assert events[3].home_score == 4
+        assert events[3].away_score == 0
+
+    def test_score_carry_forward_with_zero_sentinels(self) -> None:
+        """Old API returns 0 instead of empty for non-scoring events.
+
+        Scores must still carry forward, not reset to 0.
+        """
+        event_transformer = EventTransformer()
+        raw_data = {
+            "clock": ["PT12M00.00S", "PT11M50.00S", "PT11M45.00S", "PT11M30.00S"],
+            "period": [1, 1, 1, 1],
+            "actionType": ["Jump Ball", "Made Shot", "Rebound", "Foul"],
+            "subType": ["", "Jump Shot", "Defensive Rebound", "Shooting"],
+            # Old API: scoring event has real scores, non-scoring has 0
+            "scoreHome": [0, 2, 0, 0],
+            "scoreAway": [0, 0, 0, 0],
+            "actionNumber": [1, 2, 3, 4],
+            "personId": [100, 101, 102, 103],
+            "assistPersonId": [0, 0, 0, 0],
+            "blockPersonId": [0, 0, 0, 0],
+            "description": [
+                "Jump Ball",
+                "Layup (2 PTS)",
+                "Smith REBOUND",
+                "Shooting Foul",
+            ],
+        }
+        raw_df = pd.DataFrame(raw_data)
+        events = event_transformer.transform(raw_df, "0022400001")
+
+        # Event 0: Jump Ball — score starts at 0-0
+        assert events[0].home_score == 0
+        assert events[0].away_score == 0
+
+        # Event 1: Made Shot — score goes to 2-0
+        assert events[1].home_score == 2
+        assert events[1].away_score == 0
+
+        # Event 2: Rebound — old API sends 0, should still be 2-0
+        assert events[2].home_score == 2, "Score should carry forward, not reset to 0"
+        assert events[2].away_score == 0
+
+        # Event 3: Foul — old API sends 0, should still be 2-0
+        assert events[3].home_score == 2, "Score should carry forward, not reset to 0"
         assert events[3].away_score == 0
 
 

@@ -321,6 +321,99 @@ class GameCache:
         ).fetchall()
         return [r[0] for r in rows]
 
+    def get_score_bug_game_ids(self) -> list[str]:
+        """Return game IDs where scores are not monotonically non-decreasing.
+
+        Detects any game where ``home_score`` or ``away_score`` ever
+        decreases between consecutive events (ordered by event_number).
+        This catches the old-API bug (scores resetting to 0) as well as
+        any other score regression.
+        """
+        rows = self._connection.execute(
+            """
+            SELECT DISTINCT game_id
+            FROM (
+                SELECT game_id,
+                       home_score,
+                       away_score,
+                       LAG(home_score) OVER (
+                           PARTITION BY game_id ORDER BY event_number
+                       ) AS prev_home,
+                       LAG(away_score) OVER (
+                           PARTITION BY game_id ORDER BY event_number
+                       ) AS prev_away
+                FROM events
+            )
+            WHERE prev_home IS NOT NULL
+              AND (home_score < prev_home OR away_score < prev_away)
+            """
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def repair_score_carry_forward(self, game_ids: list[str]) -> int:
+        """Fix score carry-forward in-place for the given games.
+
+        Recomputes ``home_score``, ``away_score``, and
+        ``score_differential`` by walking each game's events in order
+        and carrying forward the last non-zero score.  No API re-fetch
+        is needed — the scoring events already have correct values.
+
+        Returns the number of games repaired.
+        """
+        repaired = 0
+        for game_id in game_ids:
+            rows = self._connection.execute(
+                """
+                SELECT event_number, home_score, away_score
+                FROM events
+                WHERE game_id = ?
+                ORDER BY event_number
+                """,
+                (game_id,),
+            ).fetchall()
+
+            if not rows:
+                continue
+
+            running_home = 0
+            running_away = 0
+            updates: list[tuple[int, int, int, str, int]] = []
+
+            for event_number, home_score, away_score in rows:
+                # Only accept a score if it's higher than what we've
+                # seen (scores are monotonically non-decreasing).
+                if home_score > running_home:
+                    running_home = home_score
+                if away_score > running_away:
+                    running_away = away_score
+
+                if home_score != running_home or away_score != running_away:
+                    updates.append(
+                        (
+                            running_home,
+                            running_away,
+                            running_home - running_away,
+                            game_id,
+                            event_number,
+                        )
+                    )
+
+            if updates:
+                with self._transaction() as cursor:
+                    cursor.executemany(
+                        """
+                        UPDATE events
+                        SET home_score = ?,
+                            away_score = ?,
+                            score_differential = ?
+                        WHERE game_id = ? AND event_number = ?
+                        """,
+                        updates,
+                    )
+                repaired += 1
+
+        return repaired
+
     def delete_game(self, game_id: str) -> None:
         """Delete a game and all its events from the cache.
 

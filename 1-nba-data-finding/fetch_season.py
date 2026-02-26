@@ -212,23 +212,38 @@ async def _fetch_single_season(
     already_cached = cache.get_cached_game_ids()
     remaining_ids = [gid for gid in game_ids if gid not in already_cached]
 
-    # Step 2b: In repair mode, also re-fetch games with bad metadata
-    repair_ids: list[str] = []
+    # Step 2b: In repair mode, fix score carry-forward bugs in-place
+    # and re-fetch games with bad metadata.
     if repair:
-        repair_ids = cache.get_incomplete_game_ids()
-        if repair_ids:
+        # Fix score bugs in-place (no re-fetch needed)
+        score_bug_ids = cache.get_score_bug_game_ids()
+        if score_bug_ids:
             logger.info(
-                "Repair mode: found %d games with incomplete metadata",
-                len(repair_ids),
+                "Repair mode: fixing %d games with score carry-forward bug in-place",
+                len(score_bug_ids),
             )
-            for gid in repair_ids:
+            repaired = cache.repair_score_carry_forward(score_bug_ids)
+            logger.info(
+                "Repair mode: repaired scores for %d games",
+                repaired,
+            )
+
+        # Re-fetch games with incomplete metadata (needs API data)
+        incomplete_ids = cache.get_incomplete_game_ids()
+        if incomplete_ids:
+            logger.info(
+                "Repair mode: found %d games with incomplete metadata — will re-fetch",
+                len(incomplete_ids),
+            )
+            for gid in incomplete_ids:
                 cache.delete_game(gid)
-            repair_set = set(repair_ids)
+            repair_set = set(incomplete_ids)
             remaining_ids = [
                 gid for gid in remaining_ids if gid not in repair_set
-            ] + repair_ids
-        else:
-            logger.info("Repair mode: no games with incomplete metadata found")
+            ] + incomplete_ids
+
+        if not score_bug_ids and not incomplete_ids:
+            logger.info("Repair mode: no games need repair")
 
     logger.info(
         "%d/%d games remaining to fetch for season %s",
@@ -415,7 +430,7 @@ def main() -> None:
     parser.add_argument(
         "--repair",
         action="store_true",
-        help="Re-fetch games with incomplete metadata (missing date, team, or score)",
+        help="Re-fetch games with incomplete metadata or broken scores (old API bug)",
     )
     parser.add_argument(
         "--config",
