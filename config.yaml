@@ -40,15 +40,20 @@ training:
   checkpoint_dir: "checkpoints"
   log_interval: 10
   loss_weights:
-    cos_clock: 2.0
-    ce_pts_diff: 5.0
-    ce_pts: 5.0
-    ce_action: 2.0
-    ce_player: 1.0
-    ce_team: 1.0
-    aux_next_scorer: 0.5
-    aux_score_delta: 0.5
-    aux_final_margin: 0.2
+    # --- Core Mechanics (High Priority) ---
+    ce_player: 3.0        # Hardest task, massive vocab, needs strong gradient
+    ce_action: 2.0        # Fundamental mechanical progression
+    ce_team: 0.5          # Easy task, highly correlated with player; don't overfit
+    
+    # --- State Context (Medium Priority) ---
+    ce_pts_diff: 1.5      # Crucial for psychological game state
+    ce_pts: 1.0           # General game pace
+    cos_clock: 1.0        # Time progression
+    
+    # --- Auxiliary World-Building (Low Priority Regularization) ---
+    aux_next_scorer: 0.5  # Short-term momentum
+    aux_score_delta: 0.5  # Medium-term momentum
+    aux_final_margin: 0.1 # Long-term global context (keep very low)
 
 heads:
   pmf_bins: 100

@@ -47,7 +47,7 @@ class _DashboardState:
 
         # Per-task raw loss histories: {task_name: [values]}
         self.task_histories: dict[str, list[float]] = {}
-        # Current loss EMA (squared) snapshot for frontend normalization
+        # Current loss EMA (squared) snapshot for normalization + stats display
         self.loss_ema: dict[str, float] = {}
 
         # Latest snapshot
@@ -210,7 +210,7 @@ class TrainingGUI:
                 if "total" in loss_dict:
                     self._state.train_steps.append(self._state.global_step)
                     self._state.train_losses.append(loss_dict["total"])
-                # Store raw per-task losses (normalized at display time)
+                # Store raw per-task losses (normalized at display time by current EMA)
                 for name, raw_val in loss_dict.items():
                     if name == "total":
                         continue
@@ -324,16 +324,17 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   }
   .task-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
     gap: 6px;
   }
   .task-item {
-    display: flex; justify-content: space-between;
-    font-size: 12px; padding: 4px 8px;
+    display: flex; justify-content: space-between; gap: 12px;
+    font-size: 12px; padding: 6px 10px;
     background: var(--surface2); border-radius: 4px;
   }
-  .task-item .name { color: var(--subtext); }
-  .task-item .val  { color: var(--text); font-weight: 600; }
+  .task-item .name { color: var(--subtext); min-width: 120px; }
+  .task-item .val  { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+
   .epoch-summary {
     margin-top: 12px; font-size: 12px; color: var(--green);
     text-align: center; min-height: 16px;
@@ -555,7 +556,7 @@ async function poll() {
       }
     }
 
-    // ── Per-task chart (normalize raw values with current EMA) ──
+    // ── Per-task chart (normalize all points by current/latest EMA) ──
     const th = d.taskHistories || {};
     const ema = d.lossEma || {};
     const steps = d.trainSteps || [];
@@ -574,7 +575,7 @@ async function poll() {
       }
       const ds = taskChart.data.datasets.find(ds => ds.label === name);
       if (ds) {
-        // Normalize: raw / sqrt(ema_squared) using current EMA
+        // Normalize: raw / sqrt(EMA(loss²)) using latest EMA
         const emaSq = ema[name];
         const scale = (emaSq && emaSq > 0) ? Math.sqrt(emaSq) : 1;
         ds.data = rawValues.map((v, i) => ({x: steps[i] || i, y: v / scale}));
@@ -589,14 +590,24 @@ async function poll() {
     totalChart.data.datasets[1].data = valPts;
     totalChart.update('none');
 
-    // Task grid
+    // Task grid — sorted, showing both raw loss and RMS EMA
+    const TASK_ORDER = ['cos_clock','ce_pts_diff','ce_pts','ce_action','ce_player','ce_team','aux_next_scorer','aux_score_delta','aux_final_margin'];
     const grid = document.getElementById('task-grid');
     grid.innerHTML = '';
-    for (const [k, v] of Object.entries(d.lossDict)) {
-      if (k === 'total') continue;
+    const sortedKeys = TASK_ORDER.filter(k => k in d.lossDict && k !== 'total');
+    // Add any unknown tasks at the end
+    for (const k of Object.keys(d.lossDict)) {
+      if (k !== 'total' && !sortedKeys.includes(k)) sortedKeys.push(k);
+    }
+    for (const k of sortedKeys) {
+      const v = d.lossDict[k];
+      const emaSq = ema[k];
+      const emaVal = (emaSq && emaSq > 0) ? Math.sqrt(emaSq) : null;
       const el = document.createElement('div');
       el.className = 'task-item';
-      el.innerHTML = `<span class="name">${k}</span><span class="val">${v.toFixed(4)}</span>`;
+      el.innerHTML = `<span class="name">${k}</span>`
+        + `<span class="val">raw: ${v.toFixed(4)}</span>`
+        + `<span class="val" style="color:var(--accent)">${emaVal ? 'ema: ' + emaVal.toFixed(4) : ''}</span>`;
       grid.appendChild(el);
     }
 
