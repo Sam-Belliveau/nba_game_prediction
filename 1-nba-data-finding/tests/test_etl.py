@@ -8,6 +8,7 @@ free throw shot result inference, and points total carry-forward.
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 import sys
 import tempfile
@@ -22,7 +23,7 @@ if str(ETL_DIR) not in sys.path:
     sys.path.insert(0, str(ETL_DIR))
 
 from cache import GameCache
-from rate_limiter import RateLimiter
+from rate_limiter import AsyncRateLimiter
 from schema import (
     ActionCategory,
     GameMetadata,
@@ -302,27 +303,93 @@ class TestEventTransformer:
 # =====================================================================
 
 
-class TestRateLimiter:
-    def test_delay_enforced(self) -> None:
+class TestAsyncRateLimiter:
+    @pytest.mark.asyncio
+    async def test_delay_enforced(self) -> None:
         """Two consecutive calls should take at least the configured delay."""
         delay = 0.2
-        limiter = RateLimiter(delay_seconds=delay)
+        limiter = AsyncRateLimiter(
+            delay_seconds=delay,
+            rate_limit_base_backoff=30.0,
+            max_backoff_seconds=600.0,
+        )
 
-        limiter.wait()
+        await limiter.wait()
         start = time.monotonic()
-        limiter.wait()
+        await limiter.wait()
         elapsed = time.monotonic() - start
 
         assert elapsed >= delay * 0.9, (
             f"Rate limiter waited only {elapsed:.3f}s, expected >= {delay}s"
         )
 
-    def test_no_delay_on_first_call(self) -> None:
-        limiter = RateLimiter(delay_seconds=1.0)
+    @pytest.mark.asyncio
+    async def test_no_delay_on_first_call(self) -> None:
+        limiter = AsyncRateLimiter(
+            delay_seconds=1.0,
+            rate_limit_base_backoff=30.0,
+            max_backoff_seconds=600.0,
+        )
         start = time.monotonic()
-        limiter.wait()
+        await limiter.wait()
         elapsed = time.monotonic() - start
         assert elapsed < 0.1
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_pauses_all_waiters(self) -> None:
+        """signal_rate_limit should block all concurrent waiters."""
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.3,
+            max_backoff_seconds=600.0,
+        )
+
+        # Trigger a rate limit — should pause for ~0.3s
+        start = time.monotonic()
+        await limiter.signal_rate_limit()
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.25, f"Pause was only {elapsed:.3f}s, expected ~0.3s"
+
+    @pytest.mark.asyncio
+    async def test_backoff_doubles_on_consecutive_hits(self) -> None:
+        """Consecutive rate limits should double the backoff."""
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.1,
+            max_backoff_seconds=600.0,
+        )
+
+        # First hit: 0.1s
+        start = time.monotonic()
+        await limiter.signal_rate_limit()
+        first_pause = time.monotonic() - start
+
+        # Second hit: 0.2s
+        start = time.monotonic()
+        await limiter.signal_rate_limit()
+        second_pause = time.monotonic() - start
+
+        assert second_pause >= first_pause * 1.5, (
+            f"Second pause ({second_pause:.3f}s) should be ~2x "
+            f"first ({first_pause:.3f}s)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_success_resets_backoff(self) -> None:
+        """signal_success should reset the consecutive counter."""
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.1,
+            max_backoff_seconds=600.0,
+        )
+
+        # Hit twice to escalate
+        await limiter.signal_rate_limit()
+        await limiter.signal_rate_limit()
+        assert limiter._consecutive_rate_limits == 2
+
+        limiter.signal_success()
+        assert limiter._consecutive_rate_limits == 0
 
 
 # =====================================================================
@@ -413,11 +480,16 @@ class TestActionCategoryMapping:
 
 
 class TestFetcherRetry:
-    def test_retry_on_failure(self, mocker) -> None:
+    @pytest.mark.asyncio
+    async def test_retry_on_failure(self) -> None:
         """Fetcher should retry on exceptions with exponential backoff."""
         from fetcher import NBAFetcher
 
-        limiter = RateLimiter(delay_seconds=0.0)
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.05,
+            max_backoff_seconds=600.0,
+        )
         fetcher = NBAFetcher(
             rate_limiter=limiter,
             max_retries=2,
@@ -437,15 +509,20 @@ class TestFetcherRetry:
                 raise ConnectionError("Simulated 429")
             return expected_df
 
-        result = fetcher._call_with_retry(flaky_call)
+        result = await fetcher._call_with_retry(flaky_call)
         assert call_count == 3
         assert result.equals(expected_df)
 
-    def test_exhausted_retries_raises(self, mocker) -> None:
+    @pytest.mark.asyncio
+    async def test_exhausted_retries_raises(self) -> None:
         """Fetcher should raise FetchError after exhausting retries."""
         from fetcher import FetchError, NBAFetcher
 
-        limiter = RateLimiter(delay_seconds=0.0)
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.05,
+            max_backoff_seconds=600.0,
+        )
         fetcher = NBAFetcher(
             rate_limiter=limiter,
             max_retries=1,
@@ -459,7 +536,7 @@ class TestFetcherRetry:
             raise ConnectionError("Always fails")
 
         with pytest.raises(FetchError):
-            fetcher._call_with_retry(always_fails)
+            await fetcher._call_with_retry(always_fails)
 
 
 # =====================================================================

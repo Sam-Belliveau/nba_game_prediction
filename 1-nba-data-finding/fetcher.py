@@ -1,16 +1,16 @@
-"""NBA API fetcher with rate limiting and exponential backoff."""
+"""NBA API fetcher with async rate limiting and exponential backoff."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import time
-from typing import Any
+from typing import Any, Callable
 
 import pandas as pd
 from nba_api.library.http import NBAHTTP
 from nba_api.stats.endpoints import LeagueGameFinder, PlayByPlayV3
 
-from rate_limiter import RateLimiter
+from rate_limiter import AsyncRateLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -20,11 +20,16 @@ class FetchError(Exception):
 
 
 class NBAFetcher:
-    """Wraps nba_api endpoints with rate limiting and retry logic."""
+    """Wraps nba_api endpoints with async rate limiting and retry logic.
+
+    The underlying nba_api library is synchronous, so each API call is
+    offloaded to a thread via ``asyncio.to_thread``. Orchestration
+    (rate limiting, backoff, parallelism) is fully async.
+    """
 
     def __init__(
         self,
-        rate_limiter: RateLimiter,
+        rate_limiter: AsyncRateLimiter,
         max_retries: int,
         backoff_base_seconds: float,
         infinite_patience: bool,
@@ -42,17 +47,10 @@ class NBAFetcher:
     # Public API
     # ------------------------------------------------------------------
 
-    def fetch_season_game_ids(self, season: str) -> list[str]:
-        """Return all Regular Season game IDs for the given season string.
-
-        Args:
-            season: NBA season identifier, e.g. "2024-25".
-
-        Returns:
-            Deduplicated list of game_id strings.
-        """
+    async def fetch_season_game_ids(self, season: str) -> list[str]:
+        """Return all Regular Season game IDs for the given season string."""
         logger.info("Fetching game list for season %s", season)
-        df = self._call_with_retry(
+        df = await self._call_with_retry(
             lambda: LeagueGameFinder(
                 season_nullable=season,
                 season_type_nullable="Regular Season",
@@ -64,17 +62,10 @@ class NBAFetcher:
         logger.info("Found %d games for season %s", len(game_ids), season)
         return game_ids
 
-    def fetch_play_by_play(self, game_id: str) -> pd.DataFrame:
-        """Return the raw play-by-play DataFrame for a single game.
-
-        Args:
-            game_id: NBA game identifier, e.g. "0022400123".
-
-        Returns:
-            Raw DataFrame from the PlayByPlayV3 endpoint.
-        """
+    async def fetch_play_by_play(self, game_id: str) -> pd.DataFrame:
+        """Return the raw play-by-play DataFrame for a single game."""
         logger.debug("Fetching play-by-play for game %s", game_id)
-        df = self._call_with_retry(
+        df = await self._call_with_retry(
             lambda: PlayByPlayV3(
                 game_id=game_id,
                 timeout=self._timeout,
@@ -82,13 +73,9 @@ class NBAFetcher:
         )
         return df
 
-    def fetch_game_metadata_from_finder(self, season: str) -> pd.DataFrame:
-        """Return the full LeagueGameFinder DataFrame for metadata extraction.
-
-        Each game appears twice (one row per team), so callers must
-        deduplicate by game_id.
-        """
-        df = self._call_with_retry(
+    async def fetch_game_metadata_from_finder(self, season: str) -> pd.DataFrame:
+        """Return the full LeagueGameFinder DataFrame for metadata extraction."""
+        df = await self._call_with_retry(
             lambda: LeagueGameFinder(
                 season_nullable=season,
                 season_type_nullable="Regular Season",
@@ -109,8 +96,7 @@ class NBAFetcher:
         nba_api caches a single Session on NBAHTTP._session (class var).
         After a rate-limit the pooled TCP connection goes stale, but the
         session keeps reusing it.  Closing + resetting forces the next
-        call to create a brand-new session with a fresh TCP connection —
-        exactly what happens when you restart the script.
+        call to create a brand-new session with a fresh TCP connection.
         """
         try:
             old = NBAHTTP._session
@@ -120,23 +106,28 @@ class NBAFetcher:
         except Exception:
             pass
 
-    def _call_with_retry(self, api_call: Any) -> pd.DataFrame:
+    async def _call_with_retry(
+        self, api_call: Callable[[], pd.DataFrame]
+    ) -> pd.DataFrame:
         """Execute an API call with rate limiting and exponential backoff.
 
-        In normal mode, retries up to max_retries times with short backoff.
-        In infinite_patience mode, retries up to max_retries times but with
-        longer exponential backoff (capped at max_backoff_seconds). If all
-        retries are exhausted, raises FetchError so the caller can skip
-        to the next item rather than blocking forever.
+        The synchronous nba_api call is offloaded to a thread. On failure
+        the global rate-limit pause is triggered so all concurrent
+        requests back off together.
         """
         attempt = 0
         while True:
-            self._rate_limiter.wait()
+            await self._rate_limiter.wait()
             try:
-                return api_call()
+                result = await asyncio.to_thread(api_call)
+                self._rate_limiter.signal_success()
+                return result
             except Exception as exc:
                 attempt += 1
                 self._reset_session()
+
+                # Trigger global pause for rate-limit style errors
+                await self._rate_limiter.signal_rate_limit()
 
                 if self._infinite_patience:
                     if attempt > self._max_retries:
@@ -156,7 +147,7 @@ class NBAFetcher:
                         exc,
                         backoff,
                     )
-                    time.sleep(backoff)
+                    await asyncio.sleep(backoff)
                     continue
 
                 # Normal mode: give up after max_retries
@@ -172,4 +163,4 @@ class NBAFetcher:
                     exc,
                     backoff,
                 )
-                time.sleep(backoff)
+                await asyncio.sleep(backoff)

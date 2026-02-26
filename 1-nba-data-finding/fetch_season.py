@@ -10,17 +10,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import signal
 import sys
-import time
 
 from tqdm import tqdm
 
 from cache import GameCache
 from config import ETLConfig
 from fetcher import FetchError, NBAFetcher
-from rate_limiter import RateLimiter
+from rate_limiter import AsyncRateLimiter
 from transformer import EventTransformer
 
 logging.basicConfig(
@@ -41,14 +41,11 @@ def _handle_sigint(signum: int, frame: object) -> None:
         logger.warning("Force quit")
         sys.exit(1)
     _INTERRUPTED = True
-    logger.info("Interrupt received — finishing current game then stopping")
+    logger.info("Interrupt received — finishing inflight games then stopping")
 
 
 def _generate_seasons_backwards(start_season: str) -> list[str]:
-    """Generate NBA season strings from start_season backwards to EARLIEST_SEASON.
-
-    E.g. "2024-25" → ["2024-25", "2023-24", ..., "1996-97"]
-    """
+    """Generate NBA season strings from start_season backwards to EARLIEST_SEASON."""
     start_year = int(start_season.split("-")[0])
     earliest_year = int(EARLIEST_SEASON.split("-")[0])
 
@@ -60,11 +57,7 @@ def _generate_seasons_backwards(start_season: str) -> list[str]:
 
 
 def _current_nba_season() -> str:
-    """Return the current NBA season string based on the date.
-
-    NBA seasons start in October, so months Oct-Dec belong to the season
-    that starts that year; Jan-Sep belong to the season that started last year.
-    """
+    """Return the current NBA season string based on the date."""
     import datetime
 
     now = datetime.datetime.now()
@@ -73,18 +66,14 @@ def _current_nba_season() -> str:
     return f"{year}-{next_year_short}"
 
 
-def _build_game_metadata_lookup(
+async def _build_game_metadata_lookup(
     fetcher: NBAFetcher,
     season: str,
 ) -> dict[str, dict]:
-    """Fetch the LeagueGameFinder table and build a lookup keyed by game_id.
-
-    Each game appears twice (once per team). We merge the two rows to get
-    both home and away info.
-    """
+    """Fetch the LeagueGameFinder table and build a lookup keyed by game_id."""
     import pandas as pd
 
-    df = fetcher.fetch_game_metadata_from_finder(season)
+    df = await fetcher.fetch_game_metadata_from_finder(season)
     lookup: dict[str, dict] = {}
 
     for game_id, group in df.groupby("GAME_ID"):
@@ -117,19 +106,85 @@ def _is_metadata_complete(meta: dict) -> bool:
     )
 
 
-def _fetch_single_season(
+async def _fetch_single_game(
+    game_id: str,
+    season: str,
+    metadata_lookup: dict[str, dict],
+    fetcher: NBAFetcher,
+    event_transformer: EventTransformer,
+    cache: GameCache,
+    cache_lock: asyncio.Lock,
+    semaphore: asyncio.Semaphore,
+    progress: tqdm,
+) -> str:
+    """Fetch, transform, and cache a single game. Returns status string.
+
+    Returns one of: 'fetched', 'failed', 'skipped'.
+    """
+    global _INTERRUPTED
+    if _INTERRUPTED:
+        return "skipped"
+
+    async with semaphore:
+        try:
+            meta_dict = metadata_lookup.get(game_id, {})
+
+            if not _is_metadata_complete(meta_dict):
+                logger.warning(
+                    "Skipping game %s — incomplete metadata "
+                    "(date=%r, home=%r, away=%r)",
+                    game_id,
+                    meta_dict.get("game_date", ""),
+                    meta_dict.get("home_team_abbreviation", ""),
+                    meta_dict.get("away_team_abbreviation", ""),
+                )
+                progress.update(1)
+                return "skipped"
+
+            raw_df = await fetcher.fetch_play_by_play(game_id)
+
+            # Transform is CPU-bound but fast — run in thread to not block
+            events = await asyncio.to_thread(
+                event_transformer.transform, raw_df, game_id
+            )
+
+            from schema import GameMetadata
+
+            metadata = GameMetadata(
+                game_id=game_id,
+                season=season,
+                game_date=meta_dict.get("game_date", ""),
+                home_team_id=meta_dict.get("home_team_id", 0),
+                away_team_id=meta_dict.get("away_team_id", 0),
+                home_team_abbreviation=meta_dict.get("home_team_abbreviation", ""),
+                away_team_abbreviation=meta_dict.get("away_team_abbreviation", ""),
+                home_score_final=meta_dict.get("home_score_final", 0),
+                away_score_final=meta_dict.get("away_score_final", 0),
+            )
+
+            # Serialize cache writes
+            async with cache_lock:
+                cache.insert_game(metadata, events)
+
+            progress.update(1)
+            return "fetched"
+
+        except FetchError as exc:
+            logger.error("Failed to fetch game %s: %s", game_id, exc)
+            progress.update(1)
+            return "failed"
+
+
+async def _fetch_single_season(
     season: str,
     cache: GameCache,
     fetcher: NBAFetcher,
     event_transformer: EventTransformer,
+    max_concurrent: int,
     limit: int | None = None,
     repair: bool = False,
 ) -> dict[str, int]:
-    """Fetch all games for a single season. Returns counts dict.
-
-    Returns:
-        {"fetched": N, "failed": N, "skipped": N, "total_games": N}
-    """
+    """Fetch all games for a single season concurrently. Returns counts dict."""
     global _INTERRUPTED
 
     logger.info("=" * 60)
@@ -145,7 +200,7 @@ def _fetch_single_season(
             season,
         )
     else:
-        game_ids = fetcher.fetch_season_game_ids(season)
+        game_ids = await fetcher.fetch_season_game_ids(season)
         cache.insert_season_game_ids(season, game_ids)
         logger.info(
             "Cached %d game IDs for season %s",
@@ -197,7 +252,7 @@ def _fetch_single_season(
     # Step 3: Build metadata lookup
     logger.info("Building game metadata lookup for %s...", season)
     try:
-        metadata_lookup = _build_game_metadata_lookup(fetcher, season)
+        metadata_lookup = await _build_game_metadata_lookup(fetcher, season)
     except FetchError as exc:
         logger.error(
             "Could not fetch metadata for season %s — skipping: %s",
@@ -211,54 +266,37 @@ def _fetch_single_season(
             "total_games": len(game_ids),
         }
 
-    # Step 4: Fetch each game
-    fetched_count = 0
-    failed_count = 0
-    skipped_count = 0
+    # Step 4: Fetch all games concurrently
+    semaphore = asyncio.Semaphore(max_concurrent)
+    cache_lock = asyncio.Lock()
 
-    for game_id in tqdm(remaining_ids, desc=f"Fetching {season}", unit="game"):
-        if _INTERRUPTED:
-            logger.info("Stopping after %d games (interrupted)", fetched_count)
-            break
+    progress = tqdm(
+        total=len(remaining_ids),
+        desc=f"Fetching {season}",
+        unit="game",
+    )
 
-        try:
-            meta_dict = metadata_lookup.get(game_id, {})
+    tasks = [
+        _fetch_single_game(
+            game_id=game_id,
+            season=season,
+            metadata_lookup=metadata_lookup,
+            fetcher=fetcher,
+            event_transformer=event_transformer,
+            cache=cache,
+            cache_lock=cache_lock,
+            semaphore=semaphore,
+            progress=progress,
+        )
+        for game_id in remaining_ids
+    ]
 
-            if not _is_metadata_complete(meta_dict):
-                logger.warning(
-                    "Skipping game %s — incomplete metadata "
-                    "(date=%r, home=%r, away=%r)",
-                    game_id,
-                    meta_dict.get("game_date", ""),
-                    meta_dict.get("home_team_abbreviation", ""),
-                    meta_dict.get("away_team_abbreviation", ""),
-                )
-                skipped_count += 1
-                continue
+    results = await asyncio.gather(*tasks)
+    progress.close()
 
-            raw_df = fetcher.fetch_play_by_play(game_id)
-            events = event_transformer.transform(raw_df, game_id)
-
-            from schema import GameMetadata
-
-            metadata = GameMetadata(
-                game_id=game_id,
-                season=season,
-                game_date=meta_dict.get("game_date", ""),
-                home_team_id=meta_dict.get("home_team_id", 0),
-                away_team_id=meta_dict.get("away_team_id", 0),
-                home_team_abbreviation=meta_dict.get("home_team_abbreviation", ""),
-                away_team_abbreviation=meta_dict.get("away_team_abbreviation", ""),
-                home_score_final=meta_dict.get("home_score_final", 0),
-                away_score_final=meta_dict.get("away_score_final", 0),
-            )
-            cache.insert_game(metadata, events)
-            fetched_count += 1
-
-        except FetchError as exc:
-            logger.error("Failed to fetch game %s: %s", game_id, exc)
-            failed_count += 1
-            continue
+    fetched_count = results.count("fetched")
+    failed_count = results.count("failed")
+    skipped_count = results.count("skipped")
 
     logger.info(
         "Season %s done: %d fetched, %d failed, %d skipped",
@@ -274,6 +312,81 @@ def _fetch_single_season(
         "skipped": skipped_count,
         "total_games": len(game_ids),
     }
+
+
+async def async_main(args: argparse.Namespace) -> None:
+    """Async entry point driven by main()."""
+    global _INTERRUPTED
+
+    config = ETLConfig.from_yaml(args.config)
+    cache = GameCache(config.resolved_cache_db_path)
+
+    use_patience = args.all_seasons
+    rate_limiter = AsyncRateLimiter(
+        delay_seconds=config.request_delay_seconds,
+        rate_limit_base_backoff=config.rate_limit_base_backoff_seconds,
+        max_backoff_seconds=config.max_backoff_seconds,
+    )
+    fetcher = NBAFetcher(
+        rate_limiter=rate_limiter,
+        max_retries=config.max_retries,
+        backoff_base_seconds=config.backoff_base_seconds,
+        infinite_patience=use_patience,
+        max_backoff_seconds=config.max_backoff_seconds,
+        request_timeout=config.request_timeout,
+    )
+    event_transformer = EventTransformer()
+
+    # Build the list of seasons to process
+    if args.all_seasons:
+        current = _current_nba_season()
+        seasons = _generate_seasons_backwards(current)
+        logger.info(
+            "All-seasons mode: %d seasons from %s to %s",
+            len(seasons),
+            seasons[0],
+            seasons[-1],
+        )
+    else:
+        seasons = [args.season]
+
+    try:
+        total_fetched = 0
+        total_failed = 0
+        total_skipped = 0
+        seasons_completed = 0
+
+        for season in seasons:
+            if _INTERRUPTED:
+                logger.info("Interrupted — stopping before season %s", season)
+                break
+
+            result = await _fetch_single_season(
+                season=season,
+                cache=cache,
+                fetcher=fetcher,
+                event_transformer=event_transformer,
+                max_concurrent=config.max_concurrent_requests,
+                limit=args.limit,
+                repair=args.repair,
+            )
+            total_fetched += result["fetched"]
+            total_failed += result["failed"]
+            total_skipped += result["skipped"]
+            seasons_completed += 1
+
+        logger.info("=" * 60)
+        logger.info(
+            "All done: %d seasons processed, %d games fetched, %d failed, %d skipped",
+            seasons_completed,
+            total_fetched,
+            total_failed,
+            total_skipped,
+        )
+        logger.info("=" * 60)
+
+    finally:
+        cache.close()
 
 
 def main() -> None:
@@ -316,71 +429,7 @@ def main() -> None:
     if not args.all_seasons and not args.season:
         parser.error("either --season or --all-seasons is required")
 
-    config = ETLConfig.from_yaml(args.config)
-    cache = GameCache(config.resolved_cache_db_path)
-
-    # Use infinite patience for --all-seasons (overnight runs)
-    use_patience = args.all_seasons
-    rate_limiter = RateLimiter(config.request_delay_seconds)
-    fetcher = NBAFetcher(
-        rate_limiter=rate_limiter,
-        max_retries=config.max_retries,
-        backoff_base_seconds=config.backoff_base_seconds,
-        infinite_patience=use_patience,
-        max_backoff_seconds=config.max_backoff_seconds,
-        request_timeout=config.request_timeout,
-    )
-    event_transformer = EventTransformer()
-
-    # Build the list of seasons to process
-    if args.all_seasons:
-        current = _current_nba_season()
-        seasons = _generate_seasons_backwards(current)
-        logger.info(
-            "All-seasons mode: %d seasons from %s to %s",
-            len(seasons),
-            seasons[0],
-            seasons[-1],
-        )
-    else:
-        seasons = [args.season]
-
-    try:
-        total_fetched = 0
-        total_failed = 0
-        total_skipped = 0
-        seasons_completed = 0
-
-        for season in seasons:
-            if _INTERRUPTED:
-                logger.info("Interrupted — stopping before season %s", season)
-                break
-
-            result = _fetch_single_season(
-                season=season,
-                cache=cache,
-                fetcher=fetcher,
-                event_transformer=event_transformer,
-                limit=args.limit,
-                repair=args.repair,
-            )
-            total_fetched += result["fetched"]
-            total_failed += result["failed"]
-            total_skipped += result["skipped"]
-            seasons_completed += 1
-
-        logger.info("=" * 60)
-        logger.info(
-            "All done: %d seasons processed, %d games fetched, %d failed, %d skipped",
-            seasons_completed,
-            total_fetched,
-            total_failed,
-            total_skipped,
-        )
-        logger.info("=" * 60)
-
-    finally:
-        cache.close()
+    asyncio.run(async_main(args))
 
 
 if __name__ == "__main__":
