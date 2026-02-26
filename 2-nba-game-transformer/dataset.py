@@ -5,8 +5,8 @@ Player and team vocabularies are built automatically (raw_id → compact index).
 
 Auxiliary targets for outcome-oriented hidden states:
     - target_next_scorer: which team scores next (home=0, away=1, neither=2)
-    - target_score_delta: score_diff change in next 10 events
-    - target_final_margin: game's final score differential
+    - target_score_delta: points_diff change in next 10 events
+    - target_final_margin: game's final point differential
 """
 
 from __future__ import annotations
@@ -101,13 +101,17 @@ class NBAGameDataset(Dataset):
     def __init__(
         self,
         db_path: pathlib.Path,
-        max_sequence_length: int = 600,
+        max_sequence_length: int,
+        max_points_diff: int,
+        max_points_total: int,
         limit_games: int | None = None,
         player_vocab: dict[int, int] | None = None,
         team_vocab: dict[int, int] | None = None,
     ) -> None:
         self._db_path = db_path
         self._max_seq_len = max_sequence_length
+        self._max_points_diff = max_points_diff
+        self._max_points_total = max_points_total
 
         # Build or use provided vocabularies
         if player_vocab is None:
@@ -191,22 +195,22 @@ class NBAGameDataset(Dataset):
             game_clock = []
             action_ids = []
             player_ids = []
-            score_diff = []
+            points_diff_raw = []  # raw float values for auxiliary target computation
             team_ids = []
             x_legacys = []
             y_legacys = []
-            points_totals = []
+            points_total_raw = []  # raw float values
             raw_team_ids = []  # un-mapped team IDs for next_scorer computation
 
             for r in rows:
                 game_clock.append(r[0])
                 action_ids.append(r[1])
                 player_ids.append(p_vocab.get(r[2], 0))
-                score_diff.append(float(r[3]))
+                points_diff_raw.append(float(r[3]))
                 team_ids.append(t_vocab.get(r[4], 0))
                 x_legacys.append(float(r[5]))
                 y_legacys.append(float(r[6]))
-                points_totals.append(float(r[7]))
+                points_total_raw.append(float(r[7]))
                 raw_team_ids.append(r[4])
 
             # --- Compute auxiliary targets before padding ---
@@ -224,26 +228,34 @@ class NBAGameDataset(Dataset):
                         break
                 next_scorer.append(found)
 
-            # target_score_delta: score_diff[min(i+10, T-1)] - score_diff[i]
+            # target_score_delta: points_diff[min(i+10, T-1)] - points_diff[i]
             score_delta = []
             for i in range(actual_len):
                 future_idx = min(i + 10, actual_len - 1)
-                score_delta.append(score_diff[future_idx] - score_diff[i])
+                score_delta.append(points_diff_raw[future_idx] - points_diff_raw[i])
 
-            # target_final_margin: the game's final score_diff (constant for
+            # target_final_margin: the game's final point diff (constant for
             # every position so the model learns to predict eventual outcome)
-            final_margin = score_diff[actual_len - 1]
+            final_margin = points_diff_raw[actual_len - 1]
             final_margin_list = [final_margin] * actual_len
+
+            # Convert raw floats to clamped integer indices for nn.Embedding
+            max_pd = self._max_points_diff
+            max_pt = self._max_points_total
+            points_diff_idx = [
+                max(0, min(int(v) + max_pd, 2 * max_pd)) for v in points_diff_raw
+            ]
+            points_total_idx = [max(0, min(int(v), max_pt)) for v in points_total_raw]
 
             # Pad
             game_clock += [_PAD["continuous"]] * pad_len
             action_ids += [_PAD["action_category"]] * pad_len
             player_ids += [_PAD["player_id"]] * pad_len
-            score_diff += [_PAD["continuous"]] * pad_len
+            points_diff_idx += [max_pd] * pad_len  # pad to center bin (0 diff)
             team_ids += [_PAD["team_id"]] * pad_len
             x_legacys += [_PAD["continuous"]] * pad_len
             y_legacys += [_PAD["continuous"]] * pad_len
-            points_totals += [_PAD["continuous"]] * pad_len
+            points_total_idx += [0] * pad_len  # pad to 0
             next_scorer += [255] * pad_len  # pad sentinel (ignored by CE loss)
             score_delta += [0.0] * pad_len
             final_margin_list += [0.0] * pad_len
@@ -261,19 +273,21 @@ class NBAGameDataset(Dataset):
                 "game_clock": torch.tensor(game_clock[sl], dtype=torch.float32),
                 "action_ids": torch.tensor(action_ids[sl], dtype=torch.long),
                 "player_ids": torch.tensor(player_ids[sl], dtype=torch.long),
-                "score_diff": torch.tensor(score_diff[sl], dtype=torch.float32),
+                "points_diff": torch.tensor(points_diff_idx[sl], dtype=torch.long),
                 "team_ids": torch.tensor(team_ids[sl], dtype=torch.long),
                 "x_legacy": torch.tensor(x_legacys[sl], dtype=torch.float32),
                 "y_legacy": torch.tensor(y_legacys[sl], dtype=torch.float32),
-                "points_total": torch.tensor(points_totals[sl], dtype=torch.float32),
+                "points_total": torch.tensor(points_total_idx[sl], dtype=torch.long),
                 # --- Targets ---
                 "target_actions": torch.tensor(action_ids[tl], dtype=torch.long),
                 "target_players": torch.tensor(player_ids[tl], dtype=torch.long),
                 "target_teams": torch.tensor(team_ids[tl], dtype=torch.long),
                 "target_game_clock": torch.tensor(game_clock[tl], dtype=torch.float32),
-                "target_score_diff": torch.tensor(score_diff[tl], dtype=torch.float32),
+                "target_points_diff": torch.tensor(
+                    points_diff_idx[tl], dtype=torch.long
+                ),
                 "target_points_total": torch.tensor(
-                    points_totals[tl], dtype=torch.float32
+                    points_total_idx[tl], dtype=torch.long
                 ),
                 # --- Auxiliary outcome targets ---
                 "target_next_scorer": torch.tensor(next_scorer[tl], dtype=torch.long),

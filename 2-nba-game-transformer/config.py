@@ -34,11 +34,15 @@ class TransformerConfig:
 
     # Per-stream embedding dimensions (concatenated to form d_model)
     d_time_dims: int
-    d_score_diff_dims: int
+    d_points_diff_dims: int
     d_points_total_dims: int
     d_action_dims: int
     d_player_dims: int
     d_team_dims: int
+
+    # Embedding range limits
+    max_points_diff: int
+    max_points_total: int
 
     # Architecture
     n_heads: int
@@ -69,7 +73,7 @@ class TransformerConfig:
         """Inferred d_model = sum of all per-stream embedding dimensions."""
         return (
             self.d_time_dims
-            + self.d_score_diff_dims
+            + self.d_points_diff_dims
             + self.d_points_total_dims
             + self.d_action_dims
             + self.d_player_dims
@@ -102,11 +106,13 @@ class TransformerConfig:
 
         return cls(
             d_time_dims=model["d_time_dims"],
-            d_score_diff_dims=model["d_score_diff_dims"],
+            d_points_diff_dims=model["d_points_diff_dims"],
             d_points_total_dims=model["d_points_total_dims"],
             d_action_dims=model["d_action_dims"],
             d_player_dims=model["d_player_dims"],
             d_team_dims=model["d_team_dims"],
+            max_points_diff=model["max_points_diff"],
+            max_points_total=model["max_points_total"],
             n_heads=model["n_heads"],
             n_layers=model["n_layers"],
             dropout=model["dropout"],

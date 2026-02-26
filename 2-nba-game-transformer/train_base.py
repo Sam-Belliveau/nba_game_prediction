@@ -1,9 +1,9 @@
 """Training script for self-supervised next-token pretraining (concatenated tokens).
 
 Architecture:
-  - Tokens are concatenated embeddings from 8 streams
+  - Tokens are concatenated embeddings from 6 streams
   - Per-stream MLP heads predict sinusoidal streams (cosine sim loss)
-  - Full-context readout heads predict categorical streams (cross-entropy loss)
+  - Full-context readout heads predict categorical/embedding streams (cross-entropy loss)
   - Auxiliary heads predict game-state targets (next_scorer, score_delta)
 
 Optimized for throughput:
@@ -46,7 +46,7 @@ INPUT_KEYS = [
     "game_clock",
     "action_ids",
     "player_ids",
-    "score_diff",
+    "points_diff",
     "team_ids",
     "points_total",
     "padding_mask",
@@ -83,8 +83,8 @@ def prune_old_checkpoints(
 
 TASK_NAMES = [
     "cos_clock",
-    "cos_pts_diff",
-    "cos_pts",
+    "ce_pts_diff",
+    "ce_pts",
     "ce_action",
     "ce_player",
     "ce_team",
@@ -125,20 +125,9 @@ def compute_multi_task_loss(
     active_mask = ~padding_mask
 
     # ---- Sinusoidal stream losses (cosine similarity via per-stream heads) ----
+    # Only game_clock remains sinusoidal
     sinusoidal_streams = [
         ("cos_clock", "target_game_clock", "pred_time", model.time_encoding),
-        (
-            "cos_pts_diff",
-            "target_score_diff",
-            "pred_score_diff",
-            model.score_diff_encoding,
-        ),
-        (
-            "cos_pts",
-            "target_points_total",
-            "pred_points_total",
-            model.points_total_encoding,
-        ),
     ]
 
     has_active = active_mask.any()
@@ -160,8 +149,10 @@ def compute_multi_task_loss(
 
         raw_losses.append((name, raw_loss))
 
-    # ---- Categorical stream losses (cross-entropy via full-context heads) ----
+    # ---- Categorical / embedding stream losses (cross-entropy) ----
     categorical_streams = [
+        ("ce_pts_diff", "logits_points_diff", "target_points_diff", -1),
+        ("ce_pts", "logits_points_total", "target_points_total", -1),
         ("ce_action", "logits_action", "target_actions", 31),
         ("ce_player", "logits_player", "target_players", 0),
         ("ce_team", "logits_team", "target_teams", 0),
@@ -417,6 +408,8 @@ def main() -> None:
     dataset = NBAGameDataset(
         db_path=config.resolved_cache_db_path,
         max_sequence_length=config.max_sequence_length,
+        max_points_diff=config.max_points_diff,
+        max_points_total=config.max_points_total,
         limit_games=args.limit_games,
     )
     logger.info(

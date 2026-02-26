@@ -2,13 +2,14 @@
 
 Architecture:
     1. Embed each event as a concatenated token from 6 streams:
-       - Sinusoidal: game_clock, score_diff, points_total
+       - Sinusoidal: game_clock
+       - Learned embeddings: points_diff, points_total
        - Categorical: action, player, team
     2. Pass through TransformerEncoderLayers with causal mask
-    3. Per-stream MLP heads predict next token's embedding per stream
+    3. Per-stream heads predict next token's value per stream
     4. Loss is computed per-stream:
-       - Cosine similarity for sinusoidal streams (via per-stream MLP heads)
-       - Cross-entropy for categorical streams (via full-context readout heads)
+       - Cosine similarity for sinusoidal streams (game_clock via per-stream MLP)
+       - Cross-entropy for categorical & embedding streams (via readout heads)
     5. Auxiliary heads predict game-state-aware targets:
        - next_scorer: which team scores next (home/away/neither)
        - score_delta: score_diff change over next 10 events
@@ -21,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from config import TransformerConfig
-from fourier_features import LogSinusoidalEncoding, SinusoidalEncoding
+from fourier_features import LogSinusoidalEncoding
 
 
 class StreamMLP(nn.Module):
@@ -49,7 +50,7 @@ class CausalNBATransformer(nn.Module):
     Tokens are formed by concatenating all embedding streams. The model
     predicts the next token via:
       - Per-stream MLP heads for sinusoidal streams (trained with cosine sim)
-      - Full-context readout heads for categorical streams (trained with CE)
+      - Full-context readout heads for categorical/embedding streams (trained with CE)
       - Auxiliary heads for game-state targets (next_scorer, score_delta, final_margin)
     """
 
@@ -57,11 +58,17 @@ class CausalNBATransformer(nn.Module):
         super().__init__()
         self.config = config
 
+        # ---- Derived vocabulary sizes for embedding streams ----
+        # points_diff: values ∈ [-max, +max] → index = value + max, clamped
+        self.num_points_diff_bins = 2 * config.max_points_diff + 1
+        # points_total: values ∈ [0, max] → index = value, clamped
+        self.num_points_total_bins = config.max_points_total + 1
+
         # ---- Slice boundaries (for extracting stream slices from d_model) ----
-        # Order: game_clock | score_diff | points_total | action | player | team
+        # Order: game_clock | points_diff | points_total | action | player | team
         dims = [
             config.d_time_dims,
-            config.d_score_diff_dims,
+            config.d_points_diff_dims,
             config.d_points_total_dims,
             config.d_action_dims,
             config.d_player_dims,
@@ -75,7 +82,7 @@ class CausalNBATransformer(nn.Module):
             offset += d
         # Named accessors for clarity
         self.slice_time = boundaries[0]
-        self.slice_score_diff = boundaries[1]
+        self.slice_points_diff = boundaries[1]
         self.slice_points_total = boundaries[2]
         self.slice_action = boundaries[3]
         self.slice_player = boundaries[4]
@@ -83,17 +90,17 @@ class CausalNBATransformer(nn.Module):
 
         # ---- Input embedding streams (each with its own width) ----
         self.time_encoding = LogSinusoidalEncoding(
-            min_period=1.0,
-            max_period=5760.0,
+            min_period=2.0,
+            max_period=2880.0 * 2.0,
             d_fourier=config.d_time_dims,
         )
-        self.score_diff_encoding = SinusoidalEncoding(
-            range_max=96,
-            d_fourier=config.d_score_diff_dims,
+        self.points_diff_embedding = nn.Embedding(
+            num_embeddings=self.num_points_diff_bins,
+            embedding_dim=config.d_points_diff_dims,
         )
-        self.points_total_encoding = SinusoidalEncoding(
-            range_max=480,
-            d_fourier=config.d_points_total_dims,
+        self.points_total_embedding = nn.Embedding(
+            num_embeddings=self.num_points_total_bins,
+            embedding_dim=config.d_points_total_dims,
         )
         self.action_embedding = nn.Embedding(
             num_embeddings=config.num_action_categories,
@@ -122,6 +129,7 @@ class CausalNBATransformer(nn.Module):
             batch_first=True,
             norm_first=True,
         )
+
         self.transformer_encoder = nn.TransformerEncoder(
             encoder_layer=encoder_layer,
             num_layers=config.n_layers,
@@ -131,13 +139,14 @@ class CausalNBATransformer(nn.Module):
         # ---- Pre-head dropout ----
         self.head_dropout = nn.Dropout(config.dropout)
 
-        # ---- Per-stream MLP heads for sinusoidal streams ----
-        # Each takes the full hidden state and predicts the stream embedding
+        # ---- Per-stream MLP head for sinusoidal stream (game_clock only) ----
         self.head_time = StreamMLP(config.d_model, config.d_time_dims)
-        self.head_score_diff = StreamMLP(config.d_model, config.d_score_diff_dims)
-        self.head_points_total = StreamMLP(config.d_model, config.d_points_total_dims)
 
-        # ---- Categorical readout heads (full hidden state → class logits) ----
+        # ---- Categorical / embedding readout heads (hidden → class logits) ----
+        self.readout_points_diff = nn.Linear(config.d_model, self.num_points_diff_bins)
+        self.readout_points_total = nn.Linear(
+            config.d_model, self.num_points_total_bins
+        )
         self.readout_action = nn.Linear(config.d_model, config.num_action_categories)
         self.readout_player = nn.Linear(config.d_model, config.num_players + 1)
         self.readout_team = nn.Linear(config.d_model, config.num_teams)
@@ -158,7 +167,7 @@ class CausalNBATransformer(nn.Module):
         game_clock: torch.Tensor,
         action_ids: torch.Tensor,
         player_ids: torch.Tensor,
-        score_diff: torch.Tensor,
+        points_diff: torch.Tensor,
         team_ids: torch.Tensor,
         points_total: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
@@ -170,31 +179,31 @@ class CausalNBATransformer(nn.Module):
             game_clock:       (B, T) float — cumulative game seconds
             action_ids:       (B, T) long  — ActionCategory indices
             player_ids:       (B, T) long  — player ID indices (vocab-mapped)
-            score_diff:       (B, T) float — home minus away score
+            points_diff:      (B, T) long  — point differential index (offset by max_points_diff)
             team_ids:         (B, T) long  — team ID (vocab-mapped)
-            points_total:     (B, T) float — running point total
+            points_total:     (B, T) long  — running point total index (clamped)
             padding_mask:     (B, T) bool  — True for padded positions
             **kwargs:         ignored (absorbs period_ids, sub_type_ids, etc.)
 
         Returns:
             Dictionary with keys:
-                'pred_time':          (B, T, d_time_dims)
-                'pred_score_diff':    (B, T, d_score_diff_dims)
-                'pred_points_total':  (B, T, d_points_total_dims)
-                'logits_action':      (B, T, num_actions)
-                'logits_player':      (B, T, num_players+1)
-                'logits_team':        (B, T, num_teams)
-                'logits_next_scorer': (B, T, 3)
-                'pred_score_delta':   (B, T, 1)
-                'pred_final_margin':  (B, T, 1)
-                'hidden_states':      (B, T, d_model)
+                'pred_time':            (B, T, d_time_dims)
+                'logits_points_diff':   (B, T, num_points_diff_bins)
+                'logits_points_total':  (B, T, num_points_total_bins)
+                'logits_action':        (B, T, num_actions)
+                'logits_player':        (B, T, num_players+1)
+                'logits_team':          (B, T, num_teams)
+                'logits_next_scorer':   (B, T, 3)
+                'pred_score_delta':     (B, T, 1)
+                'pred_final_margin':    (B, T, 1)
+                'hidden_states':        (B, T, d_model)
         """
         B, T = game_clock.shape
 
         # ---- Embed each stream at its own width ----
         time_emb = self.time_encoding(game_clock)  # (B, T, d_time)
-        score_diff_emb = self.score_diff_encoding(score_diff)  # (B, T, d_score_diff)
-        points_total_emb = self.points_total_encoding(points_total)  # (B, T, d_pts)
+        pts_diff_emb = self.points_diff_embedding(points_diff)  # (B, T, d_pts_diff)
+        pts_total_emb = self.points_total_embedding(points_total)  # (B, T, d_pts_total)
         action_emb = self.action_embedding(action_ids)  # (B, T, d_action)
         player_emb = self.player_embedding(player_ids)  # (B, T, d_player)
         team_emb = self.team_embedding(team_ids)  # (B, T, d_team)
@@ -203,8 +212,8 @@ class CausalNBATransformer(nn.Module):
         tokens = torch.cat(
             [
                 time_emb,
-                score_diff_emb,
-                points_total_emb,
+                pts_diff_emb,
+                pts_total_emb,
                 action_emb,
                 player_emb,
                 team_emb,
@@ -215,9 +224,14 @@ class CausalNBATransformer(nn.Module):
         # ---- LayerNorm + Dropout ----
         tokens = self.input_dropout(self.input_norm(tokens))
 
-        # ---- Causal mask ----
+        # ---- Causal mask (explicit for torch.compile compatibility) ----
+        causal_mask = nn.Transformer.generate_square_subsequent_mask(
+            T, device=tokens.device, dtype=torch.bool
+        )
+
         hidden_states = self.transformer_encoder(
             tokens,
+            mask=causal_mask,
             is_causal=True,
             src_key_padding_mask=padding_mask,
         )
@@ -225,12 +239,12 @@ class CausalNBATransformer(nn.Module):
         # ---- Apply head dropout to hidden states ----
         h = self.head_dropout(hidden_states)
 
-        # ---- Per-stream MLP heads for sinusoidal predictions ----
+        # ---- Per-stream MLP head for sinusoidal prediction (game_clock) ----
         pred_time = self.head_time(h)
-        pred_score_diff = self.head_score_diff(h)
-        pred_points_total = self.head_points_total(h)
 
-        # ---- Categorical readout heads (full hidden state context) ----
+        # ---- Categorical / embedding readout heads ----
+        logits_points_diff = self.readout_points_diff(h)
+        logits_points_total = self.readout_points_total(h)
         logits_action = self.readout_action(h)
         logits_player = self.readout_player(h)
         logits_team = self.readout_team(h)
@@ -242,8 +256,8 @@ class CausalNBATransformer(nn.Module):
 
         return {
             "pred_time": pred_time,
-            "pred_score_diff": pred_score_diff,
-            "pred_points_total": pred_points_total,
+            "logits_points_diff": logits_points_diff,
+            "logits_points_total": logits_points_total,
             "logits_action": logits_action,
             "logits_player": logits_player,
             "logits_team": logits_team,

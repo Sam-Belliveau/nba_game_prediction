@@ -5,13 +5,18 @@ data:
   backoff_base_seconds: 2.0
 
 model:
-  # Per-stream embedding dimensions (concatenated to form d_model = 512)
-  d_time_dims: 128       # log-spaced fourier — second-level resolution
-  d_score_diff_dims: 96  # ~1 pt resolution over ±48 range
-  d_points_total_dims: 64
-  d_action_dims: 64      # 32 categories
-  d_player_dims: 128     # high cardinality (5000+)
-  d_team_dims: 32        # low cardinality (30 teams)
+  # Per-stream embedding dimensions (concatenated to form d_model)
+  d_time_dims: 128
+  d_points_diff_dims: 64
+  d_points_total_dims: 32
+  d_action_dims: 64
+  d_player_dims: 192
+  d_team_dims: 32
+
+  # Embedding range limits (values beyond these are clamped to boundary bins)
+  max_points_diff: 48     # ±48 range → 97 bins, boundary bins represent 48+
+  max_points_total: 400   # 0-400 range → 401 bins, boundary bin represents 400+
+
   # Architecture
   n_heads: 8
   n_layers: 6
@@ -31,8 +36,8 @@ training:
   checkpoint_dir: "checkpoints"
   loss_weights:
     cos_clock: 2.0
-    cos_pts_diff: 5.0
-    cos_pts: 5.0
+    ce_pts_diff: 5.0
+    ce_pts: 5.0
     ce_action: 2.0
     ce_player: 1.0
     ce_team: 1.0
