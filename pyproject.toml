@@ -1,29 +1,37 @@
 [project]
-name = "nba-game-prediction"
-version = "0.1.0"
-description = "Production-grade NBA game outcome prediction using a Continuous-Time Transformer"
-requires-python = ">=3.11"
 dependencies = [
-    "nba_api>=1.5",
-    "torch>=2.1",
-    "pandas>=2.0",
-    "pyarrow>=14.0",
-    "matplotlib>=3.8",
-    "pyyaml>=6.0",
-    "tqdm>=4.66",
+  "nba_api>=1.5",
+  "torch>=2.1",
+  "pandas>=2.0",
+  "pyarrow>=14.0",
+  "matplotlib>=3.8",
+  "pyyaml>=6.0",
+  "tqdm>=4.66",
 ]
+description = "Production-grade NBA game outcome prediction using a Continuous-Time Transformer"
+name = "nba-game-prediction"
+requires-python = ">=3.11"
+version = "0.1.0"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.4",
-    "pytest-mock>=3.12",
+  "pytest>=7.4",
+  "pytest-mock>=3.12",
 ]
 
 [tool.pytest.ini_options]
-testpaths = [
-    "1-nba-data-finding/tests",
-    "2-nba-game-transformer/tests",
-    "3-nba-game-outcomes/tests",
-    "4-nba-visualization/tests",
-]
 pythonpath = ["."]
+testpaths = [
+  "1-nba-data-finding/tests",
+  "2-nba-game-transformer/tests",
+  "3-nba-game-outcomes/tests",
+  "4-nba-visualization/tests",
+]
+
+[tool.setuptools.packages.find]
+include = [
+  "1-nba-data-finding*",
+  "2-nba-game-transformer*",
+  "3-nba-game-outcomes*",
+  "4-nba-visualization*",
+]

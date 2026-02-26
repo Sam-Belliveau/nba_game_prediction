@@ -33,6 +33,7 @@ from torch.utils.data import DataLoader, random_split
 from config import TransformerConfig
 from dataset import NBAGameDataset
 from model import CausalNBATransformer
+from training_gui import TrainingGUI
 
 logging.basicConfig(
     level=logging.INFO,
@@ -246,12 +247,14 @@ def train_one_epoch(
     ema_decay: float,
     loss_weights: dict[str, float],
     log_interval: int = 10,
+    gui: TrainingGUI | None = None,
 ) -> float:
     model.train()
     running_loss = torch.tensor(0.0, device=device)
     num_batches = 0
 
     use_amp = device.type != "cpu"
+    total_batches = len(dataloader)
 
     for batch_idx, batch in enumerate(dataloader):
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
@@ -285,40 +288,54 @@ def train_one_epoch(
 
         if log_this_step and loss_dict is not None:
             lr = scheduler.get_last_lr()[0]
-            logger.info(
-                "E%d B%d LR=%.1e | total=%.3f",
-                epoch,
-                batch_idx + 1,
-                lr,
-                loss_dict["total"],
-            )
-            cos = " | ".join(
-                f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("cos_")
-            )
-            ce = " | ".join(
-                f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
-            )
-            aux = " | ".join(
-                f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("aux_")
-            )
 
-            def _rms_ema(k: str) -> str:
-                v = loss_ema.get(k)
-                return f"{k}={math.sqrt(v):.4f}" if v and v > 0 else f"{k}=n/a"
+            # Feed the GUI (if active, skip terminal logging)
+            if gui is not None:
+                gui.on_batch_end(
+                    epoch,
+                    batch_idx + 1,
+                    total_batches,
+                    loss_dict,
+                    lr,
+                    loss_ema=loss_ema,
+                )
+            else:
+                logger.info(
+                    "E%d B%d LR=%.1e | total=%.3f",
+                    epoch,
+                    batch_idx + 1,
+                    lr,
+                    loss_dict["total"],
+                )
+                cos = " | ".join(
+                    f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("cos_")
+                )
+                ce = " | ".join(
+                    f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("ce_")
+                )
+                aux = " | ".join(
+                    f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("aux_")
+                )
 
-            ema_cos = " | ".join(
-                _rms_ema(k) for k in TASK_NAMES if k.startswith("cos_")
-            )
-            ema_ce = " | ".join(_rms_ema(k) for k in TASK_NAMES if k.startswith("ce_"))
-            ema_aux = " | ".join(
-                _rms_ema(k) for k in TASK_NAMES if k.startswith("aux_")
-            )
-            logger.info("     cos: %s", cos)
-            logger.info(" ema cos: %s", ema_cos)
-            logger.info("      ce: %s", ce)
-            logger.info(" ema  ce: %s", ema_ce)
-            logger.info("     aux: %s", aux)
-            logger.info(" ema aux: %s", ema_aux)
+                def _rms_ema(k: str) -> str:
+                    v = loss_ema.get(k)
+                    return f"{k}={math.sqrt(v):.4f}" if v and v > 0 else f"{k}=n/a"
+
+                ema_cos = " | ".join(
+                    _rms_ema(k) for k in TASK_NAMES if k.startswith("cos_")
+                )
+                ema_ce = " | ".join(
+                    _rms_ema(k) for k in TASK_NAMES if k.startswith("ce_")
+                )
+                ema_aux = " | ".join(
+                    _rms_ema(k) for k in TASK_NAMES if k.startswith("aux_")
+                )
+                logger.info("     cos: %s", cos)
+                logger.info(" ema cos: %s", ema_cos)
+                logger.info("      ce: %s", ce)
+                logger.info(" ema  ce: %s", ema_ce)
+                logger.info("     aux: %s", aux)
+                logger.info(" ema aux: %s", ema_aux)
 
     avg_loss = (running_loss / max(num_batches, 1)).item()
     return avg_loss
@@ -382,6 +399,11 @@ def main() -> None:
         "--config",
         type=str,
         default=None,
+    )
+    parser.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="Disable the live training GUI window",
     )
     args = parser.parse_args()
 
@@ -552,6 +574,18 @@ def main() -> None:
     # EMA state for loss normalisation (persists across epochs)
     loss_ema: dict[str, float] = {}
 
+    # Live GUI
+    gui: TrainingGUI | None = None
+    if not args.no_gui:
+        try:
+            gui = TrainingGUI(
+                total_epochs=config.epochs,
+                batches_per_epoch=len(train_loader),
+            )
+        except Exception as e:
+            logger.warning("Could not start training GUI: %s", e)
+            gui = None
+
     # Training loop
     for epoch in range(start_epoch + 1, config.epochs + 1):
         epoch_start = time.monotonic()
@@ -565,6 +599,7 @@ def main() -> None:
             loss_ema,
             config.loss_ema_decay,
             config.loss_weights,
+            gui=gui,
         )
         epoch_time = time.monotonic() - epoch_start
 
@@ -586,6 +621,9 @@ def main() -> None:
             val_loss,
             epoch_time,
         )
+
+        if gui is not None:
+            gui.on_epoch_end(epoch, avg_loss, val_loss, epoch_time)
 
         # Save checkpoint
         checkpoint_path = (
@@ -610,6 +648,10 @@ def main() -> None:
 
         # Prune old checkpoints (keep last 10)
         prune_old_checkpoints(config.resolved_checkpoint_dir, epoch, keep=10)
+
+    # Close GUI
+    if gui is not None:
+        gui.close()
 
     # Save final model
     final_path = config.resolved_checkpoint_dir / "base_model_final.pt"
