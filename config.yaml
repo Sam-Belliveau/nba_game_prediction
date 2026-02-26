@@ -1,7 +1,7 @@
 data:
   cache_db_path: "data/nba_cache.db"
   request_delay_seconds: 1.0
-  max_retries: 5
+  max_retries: 12
   backoff_base_seconds: 2.0
 
 model:

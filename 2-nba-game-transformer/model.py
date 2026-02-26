@@ -26,17 +26,30 @@ from fourier_features import LogSinusoidalEncoding
 
 
 class StreamMLP(nn.Module):
-    """2-layer MLP head for predicting a sinusoidal stream from hidden state.
+    """2-layer MLP head with optional bottleneck.
 
-    hidden → Linear → GELU → Linear → stream prediction
+    hidden → Linear → GELU → Dropout → Linear → output
+
+    Args:
+        d_input:  input dimension (typically d_model)
+        d_output: output dimension (stream width or num_classes)
+        expansion: hidden-layer width = d_output * expansion
+        dropout:  dropout rate between the two linear layers
     """
 
-    def __init__(self, d_input: int, d_output: int) -> None:
+    def __init__(
+        self,
+        d_input: int,
+        d_output: int,
+        expansion: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
         super().__init__()
-        d_hidden = d_output * 2
+        d_hidden = d_output * expansion
         self.net = nn.Sequential(
             nn.Linear(d_input, d_hidden),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(d_hidden, d_output),
         )
 
@@ -140,7 +153,11 @@ class CausalNBATransformer(nn.Module):
         self.head_dropout = nn.Dropout(config.dropout)
 
         # ---- Per-stream MLP head for sinusoidal stream (game_clock only) ----
-        self.head_time = StreamMLP(config.d_model, config.d_time_dims)
+        self.head_time = StreamMLP(
+            config.d_model,
+            config.d_time_dims,
+            dropout=config.dropout,
+        )
 
         # ---- Categorical / embedding readout heads (hidden → class logits) ----
         self.readout_points_diff = nn.Linear(config.d_model, self.num_points_diff_bins)
@@ -151,10 +168,25 @@ class CausalNBATransformer(nn.Module):
         self.readout_player = nn.Linear(config.d_model, config.num_players + 1)
         self.readout_team = nn.Linear(config.d_model, config.num_teams)
 
-        # ---- Auxiliary game-state heads (full hidden state) ----
-        self.next_scorer_head = nn.Linear(config.d_model, 3)  # home/away/neither
-        self.score_delta_head = nn.Linear(config.d_model, 1)  # regression
-        self.final_margin_head = nn.Linear(config.d_model, 1)  # final score diff
+        # ---- Auxiliary game-state heads (2-layer MLPs for deeper reasoning) ----
+        self.next_scorer_head = StreamMLP(
+            config.d_model,
+            3,
+            expansion=32,
+            dropout=config.dropout,
+        )
+        self.score_delta_head = StreamMLP(
+            config.d_model,
+            1,
+            expansion=64,
+            dropout=config.dropout,
+        )
+        self.final_margin_head = StreamMLP(
+            config.d_model,
+            1,
+            expansion=64,
+            dropout=config.dropout,
+        )
 
     def _extract_slice(
         self, tensor: torch.Tensor, stream_slice: tuple[int, int]

@@ -204,30 +204,54 @@ def compute_multi_task_loss(
     raw_losses.append(("aux_final_margin", aux_fm_loss))
 
     # ---- RMS EMA normalise + weight and sum ----
+    # On log steps we sync to CPU to update EMA and record metrics.
+    # On non-log steps we skip .item() entirely (avoids GPU→CPU sync)
+    # and use the stale EMA scale, which barely drifts at 0.99 decay.
     weighted_parts: list[torch.Tensor] = []
-    for name, raw in raw_losses:
-        val = raw.detach().item()
-        sq_val = val * val
 
-        # Update EMA of squared loss (seed on first step)
-        if name not in loss_ema:
-            if math.isfinite(sq_val):
-                loss_ema[name] = sq_val
-        else:
-            if math.isfinite(sq_val):
-                loss_ema[name] = ema_decay * loss_ema[name] + (1 - ema_decay) * sq_val
+    if log_this_step:
+        # Sync once: pull all raw losses to CPU in one go
+        raw_vals = {name: raw.detach().item() for name, raw in raw_losses}
 
-        # RMS scale = sqrt(EMA(loss²))
-        ema_sq = loss_ema.get(name)
-        if ema_sq is not None and ema_sq > 0:
-            scale = math.sqrt(ema_sq)
-        else:
-            scale = max(abs(val), 1e-8)
+        for name, raw in raw_losses:
+            val = raw_vals[name]
+            sq_val = val * val
 
-        weight = loss_weights.get(name, 1.0)
-        weighted_parts.append(weight * raw / scale)
-        if loss_dict is not None:
-            loss_dict[name] = val
+            # Update EMA of squared loss (seed on first step)
+            if name not in loss_ema:
+                if math.isfinite(sq_val):
+                    loss_ema[name] = sq_val
+            else:
+                if math.isfinite(sq_val):
+                    loss_ema[name] = (
+                        ema_decay * loss_ema[name] + (1 - ema_decay) * sq_val
+                    )
+
+            # RMS scale = sqrt(EMA(loss²))
+            ema_sq = loss_ema.get(name)
+            if ema_sq is not None and ema_sq > 0:
+                scale = math.sqrt(ema_sq)
+            else:
+                scale = max(abs(val), 1e-8)
+
+            weight = loss_weights.get(name, 1.0)
+            weighted_parts.append(weight * raw / scale)
+            if loss_dict is not None:
+                loss_dict[name] = val
+    else:
+        # Fast path: no .item(), no EMA update, use stale scales
+        for name, raw in raw_losses:
+            ema_sq = loss_ema.get(name)
+            if ema_sq is not None and ema_sq > 0:
+                scale = math.sqrt(ema_sq)
+            else:
+                # EMA not yet seeded — fall back to a single sync
+                val = raw.detach().item()
+                scale = max(abs(val), 1e-8)
+                loss_ema[name] = val * val  # seed it
+
+            weight = loss_weights.get(name, 1.0)
+            weighted_parts.append(weight * raw / scale)
 
     total_loss = torch.stack(weighted_parts).sum()
     if loss_dict is not None:
