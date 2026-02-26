@@ -310,6 +310,10 @@ def train_one_epoch(
         running_loss += loss.detach()
         num_batches += 1
 
+        # Update progress bar every batch (lightweight, no GPU sync)
+        if gui is not None:
+            gui.on_progress(epoch, batch_idx + 1, total_batches)
+
         if log_this_step and loss_dict is not None:
             lr = scheduler.get_last_lr()[0]
 

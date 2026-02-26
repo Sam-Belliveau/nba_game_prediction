@@ -61,6 +61,11 @@ class _DashboardState:
         self.last_val_loss = 0.0
         self.epoch_start = time.monotonic()
 
+        # Batch timing (EMA smoothed)
+        self._last_batch_time: float = 0.0
+        self.batch_time_ema: float = 0.0  # seconds per batch
+        self._batch_time_ema_decay: float = 0.95
+
     def to_json(self) -> str:
         with self.lock:
             return json.dumps(
@@ -82,6 +87,7 @@ class _DashboardState:
                     "lastTrainLoss": self.last_train_loss,
                     "lastValLoss": self.last_val_loss,
                     "elapsed": time.monotonic() - self.epoch_start,
+                    "batchTimeEma": self.batch_time_ema,
                 }
             )
 
@@ -151,6 +157,38 @@ class TrainingGUI:
         logger.info("Training dashboard: %s", url)
         webbrowser.open(url)
 
+    def on_progress(
+        self,
+        epoch: int,
+        batch_idx: int,
+        total_batches: int,
+    ) -> None:
+        """Lightweight progress-only update — called every batch."""
+        if self._closed:
+            return
+        now = time.monotonic()
+        with self._state.lock:
+            epoch_changed = epoch != self._state.epoch
+            if epoch_changed:
+                self._state.epoch = epoch
+                self._state.epoch_start = now
+            self._state.batch = batch_idx
+            self._state.total_batches = total_batches
+
+            # Update batch time EMA (skip on first batch / epoch transition)
+            prev = self._state._last_batch_time
+            if prev > 0 and not epoch_changed:
+                dt = now - prev
+                if dt > 0:
+                    if self._state.batch_time_ema <= 0:
+                        self._state.batch_time_ema = dt
+                    else:
+                        d = self._state._batch_time_ema_decay
+                        self._state.batch_time_ema = (
+                            d * self._state.batch_time_ema + (1 - d) * dt
+                        )
+            self._state._last_batch_time = now
+
     def on_batch_end(
         self,
         epoch: int,
@@ -163,9 +201,6 @@ class TrainingGUI:
         if self._closed:
             return
         with self._state.lock:
-            if epoch != self._state.epoch:
-                self._state.epoch = epoch
-                self._state.epoch_start = time.monotonic()
             self._state.batch = batch_idx
             self._state.total_batches = total_batches
             self._state.lr = lr
@@ -331,11 +366,26 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="info-card" style="margin-bottom:16px">
-  <div class="label">Batch Progress</div>
-  <div class="progress-outer">
-    <div class="progress-inner" id="prog-bar" style="width:0%"></div>
-    <div class="progress-text" id="prog-text">0 / 0</div>
+<div class="info-grid" style="grid-template-columns: 1fr 1fr; margin-bottom:16px">
+  <div class="info-card">
+    <div class="label">Batch Progress</div>
+    <div class="progress-outer">
+      <div class="progress-inner" id="prog-bar" style="width:0%"></div>
+      <div class="progress-text" id="prog-text">0 / 0</div>
+    </div>
+  </div>
+  <div class="info-card">
+    <div class="label">Timing</div>
+    <div style="display:flex; gap: 24px; margin-top: 4px">
+      <div>
+        <span style="font-size:11px; color:var(--subtext)">Batch: </span>
+        <span id="batch-time" style="font-size:16px; font-weight:700; color:var(--green)">—</span>
+      </div>
+      <div>
+        <span style="font-size:11px; color:var(--subtext)">ETA: </span>
+        <span id="eta" style="font-size:16px; font-weight:700; color:var(--peach)">—</span>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -481,6 +531,29 @@ async function poll() {
     document.getElementById('prog-bar').style.width = (frac * 100) + '%';
     document.getElementById('prog-text').textContent =
       `${d.batch} / ${d.totalBatches}  (${(frac*100).toFixed(0)}%)`;
+
+    // Batch timing & ETA
+    const bt = d.batchTimeEma;
+    if (bt && bt > 0) {
+      document.getElementById('batch-time').textContent =
+        bt >= 1 ? bt.toFixed(2) + 's' : (bt * 1000).toFixed(0) + 'ms';
+      // ETA: remaining batches this epoch + remaining full epochs
+      const batchesLeft = Math.max(0, d.totalBatches - d.batch);
+      const epochsLeft = Math.max(0, d.totalEpochs - d.epoch);
+      const totalBatchesLeft = batchesLeft + epochsLeft * d.batchesPerEpoch;
+      const etaSec = totalBatchesLeft * bt;
+      if (etaSec < 60) {
+        document.getElementById('eta').textContent = Math.round(etaSec) + 's';
+      } else if (etaSec < 3600) {
+        const m = Math.floor(etaSec / 60);
+        const s = Math.round(etaSec % 60);
+        document.getElementById('eta').textContent = m + 'm ' + s + 's';
+      } else {
+        const h = Math.floor(etaSec / 3600);
+        const m = Math.round((etaSec % 3600) / 60);
+        document.getElementById('eta').textContent = h + 'h ' + m + 'm';
+      }
+    }
 
     // ── Per-task chart (normalize raw values with current EMA) ──
     const th = d.taskHistories || {};
