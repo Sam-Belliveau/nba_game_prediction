@@ -82,6 +82,49 @@ def prune_old_checkpoints(
             logger.info("Pruned old checkpoint: %s", p.name)
 
 
+def migrate_model_weights(
+    model: CausalNBATransformer,
+    old_state_dict: dict[str, torch.Tensor],
+) -> list[str]:
+    """Load old_state_dict into model, expanding any resized embedding layers.
+
+    Keys that exist in both dicts with matching shapes are loaded directly.
+    Keys with shape mismatches (e.g. vocab-size growth) are partially copied
+    — the old weights fill a slice of the new (larger) tensor.
+    Keys only in old_state_dict are skipped; keys only in the new model
+    keep their random initialisation.
+
+    Returns:
+        List of key names that were resized (empty if perfect match).
+    """
+    model_state = model.state_dict()
+    compatible: dict[str, torch.Tensor] = {}
+    resized: list[str] = []
+
+    for k, v in old_state_dict.items():
+        if k in model_state and v.shape != model_state[k].shape:
+            resized.append(k)
+        elif k in model_state:
+            compatible[k] = v
+        else:
+            logger.info("Skipping checkpoint key (not in model): %s", k)
+
+    model.load_state_dict(compatible, strict=False)
+
+    for k in resized:
+        old_t = old_state_dict[k]
+        slices = tuple(slice(0, s) for s in old_t.shape)
+        model_state[k][slices] = old_t
+        logger.info(
+            "Expanded %s: %s → %s",
+            k,
+            list(old_t.shape),
+            list(model_state[k].shape),
+        )
+
+    return resized
+
+
 TASK_NAMES = [
     "cos_clock",
     "ce_pts_diff",
@@ -577,33 +620,14 @@ def main() -> None:
             try:
                 load_model.load_state_dict(ckpt["model_state_dict"])
             except RuntimeError:
-                # Vocab size changed or architecture mismatch
-                ckpt_state = ckpt["model_state_dict"]
-                model_state = load_model.state_dict()
-                compatible, resized = {}, []
-                for k, v in ckpt_state.items():
-                    if k in model_state and v.shape != model_state[k].shape:
-                        resized.append(k)
-                    elif k in model_state:
-                        compatible[k] = v
-                    else:
-                        logger.info("Skipping checkpoint key (not in model): %s", k)
-                load_model.load_state_dict(compatible, strict=False)
-                for k in resized:
-                    old_t = ckpt_state[k]
-                    slices = tuple(slice(0, s) for s in old_t.shape)
-                    model_state[k][slices] = old_t
-                    logger.info(
-                        "Expanded %s: %s → %s",
-                        k,
-                        list(old_t.shape),
-                        list(model_state[k].shape),
+                # Vocab size changed or architecture mismatch — use migration
+                resized = migrate_model_weights(load_model, ckpt["model_state_dict"])
+                if resized:
+                    logger.warning(
+                        "Loaded checkpoint with resized/missing layers — architecture "
+                        "changed. New layers keep random initialisation. "
+                        "Optimizer state reset."
                     )
-                logger.warning(
-                    "Loaded checkpoint with resized/missing layers — architecture "
-                    "changed. New layers keep random initialisation. "
-                    "Optimizer state reset."
-                )
             else:
                 try:
                     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -634,6 +658,108 @@ def main() -> None:
 
     # Training loop
     for epoch in range(start_epoch + 1, config.epochs + 1):
+        # --- Hot-reload new games between epochs ---
+        old_num_players = config.num_players
+        old_num_teams = config.num_teams
+        new_games, new_num_players, new_num_teams = dataset.reload()
+
+        if new_games > 0:
+            logger.info(
+                "Hot-reload: %d new games added (%d total)",
+                new_games,
+                len(dataset),
+            )
+
+            # Check if vocab grew → need model migration
+            vocab_grew = (
+                new_num_players > old_num_players or new_num_teams > old_num_teams
+            )
+            if vocab_grew:
+                logger.info(
+                    "Vocab grew (players %d→%d, teams %d→%d) — migrating model",
+                    old_num_players,
+                    new_num_players,
+                    old_num_teams,
+                    new_num_teams,
+                )
+                # Save current weights
+                save_model = model._orig_mod if hasattr(model, "_orig_mod") else model
+                old_state = save_model.state_dict()
+
+                # Rebuild config with new vocab sizes
+                config = TransformerConfig(
+                    **{
+                        **{
+                            f.name: getattr(config, f.name)
+                            for f in config.__dataclass_fields__.values()
+                        },
+                        "num_players": new_num_players,
+                        "num_teams": new_num_teams,
+                    }
+                )
+
+                # Build new model and migrate weights
+                model = CausalNBATransformer(config)
+                model = model.to(device)
+                resized = migrate_model_weights(model, old_state)
+                if resized:
+                    logger.info("Resized layers: %s", resized)
+
+                # Re-compile
+                try:
+                    model = torch.compile(model)
+                except Exception as e:
+                    logger.warning("torch.compile failed after migration: %s", e)
+
+                # Rebuild optimizer (scheduler rebuilt below regardless)
+                optimizer = torch.optim.AdamW(
+                    model.parameters(),
+                    lr=config.learning_rate,
+                    weight_decay=config.weight_decay,
+                )
+
+            # Rebuild train/val split with the enlarged dataset
+            total = len(dataset)
+            val_size = max(1, int(total * 0.1))
+            train_size = total - val_size
+            train_dataset, val_dataset = random_split(
+                dataset,
+                [train_size, val_size],
+                generator=torch.Generator().manual_seed(42),
+            )
+            logger.info("Re-split: %d train / %d val games", train_size, val_size)
+
+            train_loader = DataLoader(
+                train_dataset,
+                batch_size=config.batch_size,
+                shuffle=True,
+                num_workers=0,
+                drop_last=True,
+                pin_memory=use_pin_memory,
+            )
+            val_loader = DataLoader(
+                val_dataset,
+                batch_size=config.batch_size,
+                shuffle=False,
+                num_workers=0,
+                drop_last=False,
+                pin_memory=use_pin_memory,
+            )
+
+            # Recompute scheduler for remaining epochs
+            remaining_epochs = config.epochs - epoch + 1
+            total_steps = remaining_epochs * len(train_loader)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=max(total_steps, 1),
+            )
+
+            # Update GUI batches_per_epoch
+            if gui is not None:
+                gui._state.batches_per_epoch = len(train_loader)
+        else:
+            logger.info("No new games since last epoch")
+
         epoch_start = time.monotonic()
         avg_loss = train_one_epoch(
             model,

@@ -128,6 +128,7 @@ class NBAGameDataset(Dataset):
         self._num_teams = len(self._team_vocab)  # includes sentinel 0
 
         # Preload all games into memory
+        self._loaded_game_ids: set[str] = set()
         self._samples = self._preload_all(limit_games)
 
     @property
@@ -152,16 +153,29 @@ class NBAGameDataset(Dataset):
         """Load all games from SQLite and build tensor dicts in one pass."""
         conn = sqlite3.connect(str(self._db_path))
 
-        # Build home_team_id lookup from games table
-        home_team_lookup: dict[str, int] = {}
-        for row in conn.execute("SELECT game_id, home_team_id FROM games").fetchall():
-            home_team_lookup[row[0]] = row[1]
-
         # Get game IDs
         query = "SELECT DISTINCT game_id FROM events ORDER BY game_id"
         if limit is not None:
             query += f" LIMIT {limit}"
         game_ids = [r[0] for r in conn.execute(query).fetchall()]
+        conn.close()
+
+        samples = self._load_games_by_ids(game_ids)
+        self._loaded_game_ids.update(game_ids)
+        logger.info("Preloaded %d games into memory", len(samples))
+        return samples
+
+    def _load_games_by_ids(self, game_ids: list[str]) -> list[dict[str, torch.Tensor]]:
+        """Load specific games from SQLite and build tensor dicts."""
+        if not game_ids:
+            return []
+
+        conn = sqlite3.connect(str(self._db_path))
+
+        # Build home_team_id lookup from games table
+        home_team_lookup: dict[str, int] = {}
+        for row in conn.execute("SELECT game_id, home_team_id FROM games").fetchall():
+            home_team_lookup[row[0]] = row[1]
 
         samples = []
         p_vocab = self._player_vocab
@@ -303,8 +317,49 @@ class NBAGameDataset(Dataset):
             samples.append(sample)
 
         conn.close()
-        logger.info("Preloaded %d games into memory", len(samples))
         return samples
+
+    def reload(self) -> tuple[int, int, int]:
+        """Check the DB for new games and load them incrementally.
+
+        Rebuilds player/team vocabularies to capture any newly seen
+        players or teams. Existing samples are kept as-is (they still
+        use the old vocab indices, which remain valid since vocabs only
+        grow — new IDs are appended at higher indices).
+
+        Returns:
+            (new_game_count, num_players, num_teams)
+        """
+        # Rebuild vocabs to pick up any new players/teams
+        self._player_vocab = build_player_vocab(self._db_path)
+        self._team_vocab = build_team_vocab(self._db_path)
+        self._num_players = len(self._player_vocab)
+        self._num_teams = len(self._team_vocab)
+
+        # Find new game IDs
+        conn = sqlite3.connect(str(self._db_path))
+        all_game_ids = {
+            r[0] for r in conn.execute("SELECT DISTINCT game_id FROM events").fetchall()
+        }
+        conn.close()
+
+        new_ids = sorted(all_game_ids - self._loaded_game_ids)
+        if not new_ids:
+            return 0, self._num_players, self._num_teams
+
+        # Load only the new games
+        new_samples = self._load_games_by_ids(new_ids)
+        self._samples.extend(new_samples)
+        self._loaded_game_ids.update(new_ids)
+
+        logger.info(
+            "Reloaded dataset: %d new games (%d total), %d players, %d teams",
+            len(new_samples),
+            len(self._samples),
+            self._num_players,
+            self._num_teams,
+        )
+        return len(new_samples), self._num_players, self._num_teams
 
     def __len__(self) -> int:
         return len(self._samples)

@@ -139,7 +139,7 @@ class TrainingGUI:
 
         for port in _PORT_RANGE:
             try:
-                self._server = HTTPServer(("127.0.0.1", port), handler_cls)
+                self._server = HTTPServer(("0.0.0.0", port), handler_cls)
                 break
             except OSError:
                 continue
