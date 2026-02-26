@@ -558,9 +558,6 @@ class TestFetcherRetry:
         fetcher = NBAFetcher(
             rate_limiter=limiter,
             max_retries=2,
-            backoff_base_seconds=0.1,
-            infinite_patience=False,
-            max_backoff_seconds=600.0,
             request_timeout=30,
         )
 
@@ -591,9 +588,6 @@ class TestFetcherRetry:
         fetcher = NBAFetcher(
             rate_limiter=limiter,
             max_retries=1,
-            backoff_base_seconds=0.1,
-            infinite_patience=False,
-            max_backoff_seconds=600.0,
             request_timeout=30,
         )
 
@@ -616,9 +610,6 @@ class TestFetcherRetry:
         fetcher = NBAFetcher(
             rate_limiter=limiter,
             max_retries=1,
-            backoff_base_seconds=0.05,
-            infinite_patience=False,
-            max_backoff_seconds=0.1,
             request_timeout=1,  # 1s timeout → wait_for fires at 11s
         )
 

@@ -321,7 +321,6 @@ async def async_main(args: argparse.Namespace) -> None:
     config = ETLConfig.from_yaml(args.config)
     cache = GameCache(config.resolved_cache_db_path)
 
-    use_patience = args.all_seasons
     rate_limiter = AsyncRateLimiter(
         delay_seconds=config.request_delay_seconds,
         rate_limit_base_backoff=config.rate_limit_base_backoff_seconds,
@@ -330,9 +329,6 @@ async def async_main(args: argparse.Namespace) -> None:
     fetcher = NBAFetcher(
         rate_limiter=rate_limiter,
         max_retries=config.max_retries,
-        backoff_base_seconds=config.backoff_base_seconds,
-        infinite_patience=use_patience,
-        max_backoff_seconds=config.max_backoff_seconds,
         request_timeout=config.request_timeout,
     )
     # Wire session reset so the rate limiter resets the HTTP session

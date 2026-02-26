@@ -23,7 +23,6 @@ class ETLConfig:
     cache_db_path: str
     request_delay_seconds: float
     max_retries: int
-    backoff_base_seconds: float
     max_backoff_seconds: float
     request_timeout: int
     max_concurrent_requests: int
@@ -47,7 +46,6 @@ class ETLConfig:
             cache_db_path=data_section["cache_db_path"],
             request_delay_seconds=data_section["request_delay_seconds"],
             max_retries=data_section["max_retries"],
-            backoff_base_seconds=data_section["backoff_base_seconds"],
             max_backoff_seconds=data_section["max_backoff_seconds"],
             request_timeout=data_section["request_timeout"],
             max_concurrent_requests=data_section["max_concurrent_requests"],

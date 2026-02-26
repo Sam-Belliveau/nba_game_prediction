@@ -1,11 +1,15 @@
-"""NBA API fetcher with async rate limiting and exponential backoff."""
+"""NBA API fetcher with async rate limiting.
+
+All backoff/retry timing is managed by the central AsyncRateLimiter.
+The fetcher just counts attempts and gives up after max_retries.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import threading
-from typing import Any, Callable
+from typing import Callable
 
 import pandas as pd
 from nba_api.library.http import NBAHTTP
@@ -24,24 +28,19 @@ class NBAFetcher:
     """Wraps nba_api endpoints with async rate limiting and retry logic.
 
     The underlying nba_api library is synchronous, so each API call is
-    offloaded to a thread via ``asyncio.to_thread``. Orchestration
-    (rate limiting, backoff, parallelism) is fully async.
+    offloaded to a thread via ``asyncio.to_thread``.  All backoff timing
+    is delegated to the ``AsyncRateLimiter``; this class only counts
+    attempts and gives up after ``max_retries``.
     """
 
     def __init__(
         self,
         rate_limiter: AsyncRateLimiter,
         max_retries: int,
-        backoff_base_seconds: float,
-        infinite_patience: bool,
-        max_backoff_seconds: float,
         request_timeout: int,
     ) -> None:
         self._rate_limiter = rate_limiter
         self._max_retries = max_retries
-        self._backoff_base = backoff_base_seconds
-        self._infinite_patience = infinite_patience
-        self._max_backoff = max_backoff_seconds
         self._timeout = request_timeout
         self._session_lock = threading.Lock()
 
@@ -114,11 +113,13 @@ class NBAFetcher:
     async def _call_with_retry(
         self, api_call: Callable[[], pd.DataFrame]
     ) -> pd.DataFrame:
-        """Execute an API call with rate limiting and exponential backoff.
+        """Execute an API call with rate limiting and retries.
 
-        The synchronous nba_api call is offloaded to a thread. On failure
-        the global rate-limit pause is triggered so all concurrent
-        requests back off together.
+        The synchronous nba_api call is offloaded to a thread.  On
+        failure the global rate-limit pause is triggered so all
+        concurrent requests back off together.  This method does NOT
+        add its own sleep — the rate limiter is the single source of
+        truth for all backoff timing.
         """
         attempt = 0
         while True:
@@ -132,44 +133,19 @@ class NBAFetcher:
                 return result
             except Exception as exc:
                 attempt += 1
-
-                # Trigger global pause for rate-limit style errors.
-                # The rate limiter calls _reset_session via its callback
-                # exactly once for the leader; follower tasks just wait.
-                await self._rate_limiter.signal_rate_limit()
-
-                if self._infinite_patience:
-                    if attempt > self._max_retries:
-                        raise FetchError(
-                            f"API call failed after {attempt} attempts "
-                            f"(patience mode) — skipping"
-                        ) from exc
-                    backoff = min(
-                        self._backoff_base * (2**attempt),
-                        self._max_backoff,
-                    )
-                    logger.warning(
-                        "API call failed (attempt %d/%d, patience mode): %s. "
-                        "Retrying in %.0fs...",
-                        attempt,
-                        self._max_retries,
-                        exc,
-                        backoff,
-                    )
-                    await asyncio.sleep(backoff)
-                    continue
-
-                # Normal mode: give up after max_retries
-                if attempt > self._max_retries:
-                    raise FetchError(
-                        f"API call failed after {self._max_retries + 1} attempts"
-                    ) from exc
-                backoff = self._backoff_base**attempt
                 logger.warning(
-                    "API call failed (attempt %d/%d): %s. Retrying in %.1fs",
+                    "API call failed (attempt %d/%d): %s",
                     attempt,
                     self._max_retries + 1,
                     exc,
-                    backoff,
                 )
-                await asyncio.sleep(backoff)
+
+                if attempt > self._max_retries:
+                    raise FetchError(
+                        f"API call failed after {attempt} attempts"
+                    ) from exc
+
+                # Let the central rate limiter handle all backoff timing.
+                # signal_rate_limit pauses ALL tasks, resets the session,
+                # and sleeps for the appropriate backoff duration.
+                await self._rate_limiter.signal_rate_limit()
