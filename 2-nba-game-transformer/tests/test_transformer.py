@@ -46,7 +46,25 @@ TEST_CONFIG = TransformerConfig(
     num_action_categories=32,
     num_players=100,
     num_teams=40,
+    batch_size=2,
+    learning_rate=3e-4,
+    weight_decay=0.01,
+    loss_ema_decay=0.99,
+    loss_weights={
+        "cos_clock": 1.0,
+        "cos_pts_diff": 1.0,
+        "cos_pts": 1.0,
+        "ce_action": 1.0,
+        "ce_player": 1.0,
+        "ce_team": 1.0,
+        "aux_next_scorer": 1.0,
+        "aux_score_delta": 1.0,
+        "aux_final_margin": 1.0,
+    },
+    epochs=1,
     device_str="cpu",
+    checkpoint_dir="checkpoints",
+    cache_db_path="data/nba_cache.db",
 )
 
 BATCH_SIZE = 2

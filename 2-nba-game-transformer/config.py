@@ -3,24 +3,10 @@
 from __future__ import annotations
 
 import pathlib
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 import torch
 import yaml
-
-# Default per-task loss weights
-_DEFAULT_LOSS_WEIGHTS: dict[str, float] = {
-    "cos_clock": 1.0,
-    "cos_pts_diff": 3.0,
-    "cos_pts": 2.5,
-    "ce_action": 1.5,
-    "ce_player": 0.3,
-    "ce_team": 1.0,
-    "aux_next_scorer": 1.5,
-    "aux_score_delta": 2.0,
-    "aux_final_margin": 1.5,
-}
 
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -39,42 +25,44 @@ def resolve_device(device_str: str) -> torch.device:
 class TransformerConfig:
     """All hyperparameters for the Continuous-Time Transformer.
 
+    Every field is required — values come from config.yaml (the single
+    source of truth).  No defaults are provided so that a missing key
+    produces a clear error rather than a silent fallback.
+
     d_model is inferred as the sum of all per-stream embedding dimensions.
     """
 
-    # Per-stream embedding dimensions (concatenated to form d_model = 1024)
-    d_time_dims: int = 192
-    d_score_diff_dims: int = 192
-    d_points_total_dims: int = 192
-    d_action_dims: int = 96
-    d_player_dims: int = 160
-    d_team_dims: int = 64
+    # Per-stream embedding dimensions (concatenated to form d_model)
+    d_time_dims: int
+    d_score_diff_dims: int
+    d_points_total_dims: int
+    d_action_dims: int
+    d_player_dims: int
+    d_team_dims: int
 
     # Architecture
-    n_heads: int = 8
-    n_layers: int = 6
-    dropout: float = 0.1
-    max_sequence_length: int = 600
-    num_action_categories: int = 32
-    num_players: int = 5000
+    n_heads: int
+    n_layers: int
+    dropout: float
+    max_sequence_length: int
+    num_action_categories: int
+    num_players: int
 
     # Vocabulary sizes
-    num_teams: int = 40  # 30 NBA teams + padding/unknown buffer
+    num_teams: int
 
     # Training
-    batch_size: int = 32
-    learning_rate: float = 3e-4
-    weight_decay: float = 0.01
-    loss_ema_decay: float = 0.99
-    loss_weights: dict[str, float] = field(
-        default_factory=lambda: dict(_DEFAULT_LOSS_WEIGHTS)
-    )
-    epochs: int = 50
-    device_str: str = "auto"
-    checkpoint_dir: str = "checkpoints"
+    batch_size: int
+    learning_rate: float
+    weight_decay: float
+    loss_ema_decay: float
+    loss_weights: dict[str, float]
+    epochs: int
+    device_str: str
+    checkpoint_dir: str
 
     # Data
-    cache_db_path: str = "data/nba_cache.db"
+    cache_db_path: str
 
     @property
     def d_model(self) -> int:
@@ -108,53 +96,31 @@ class TransformerConfig:
         with open(config_path) as fh:
             raw = yaml.safe_load(fh)
 
-        model_section = raw.get("model", {})
-        training_section = raw.get("training", {})
-        data_section = raw.get("data", {})
-
-        # Pull actual defaults from __dataclass_fields__.
-        import dataclasses as _dc
-
-        defaults: dict[str, Any] = {}
-        for f in cls.__dataclass_fields__.values():
-            if f.default is not _dc.MISSING:
-                defaults[f.name] = f.default
-            elif f.default_factory is not _dc.MISSING:  # type: ignore[attr-defined]
-                defaults[f.name] = f.default_factory()  # type: ignore[attr-defined]
-
-        def _m(key: str) -> object:
-            return model_section.get(key, defaults[key])
-
-        def _t(key: str, *, yaml_key: str | None = None) -> object:
-            return training_section.get(yaml_key or key, defaults[key])
-
-        def _d(key: str) -> object:
-            return data_section.get(key, defaults[key])
+        model = raw.get("model", {})
+        training = raw.get("training", {})
+        data = raw.get("data", {})
 
         return cls(
-            d_time_dims=_m("d_time_dims"),
-            d_score_diff_dims=_m("d_score_diff_dims"),
-            d_points_total_dims=_m("d_points_total_dims"),
-            d_action_dims=_m("d_action_dims"),
-            d_player_dims=_m("d_player_dims"),
-            d_team_dims=_m("d_team_dims"),
-            n_heads=_m("n_heads"),
-            n_layers=_m("n_layers"),
-            dropout=_m("dropout"),
-            max_sequence_length=_m("max_sequence_length"),
-            num_action_categories=_m("num_action_categories"),
-            num_players=_m("num_players"),
-            num_teams=_m("num_teams"),
-            batch_size=_t("batch_size"),
-            learning_rate=_t("learning_rate"),
-            weight_decay=_t("weight_decay"),
-            loss_ema_decay=_t("loss_ema_decay"),
-            loss_weights={
-                **defaults["loss_weights"],
-                **training_section.get("loss_weights", {}),
-            },
-            epochs=_t("epochs"),
-            device_str=_t("device_str", yaml_key="device"),
-            checkpoint_dir=_t("checkpoint_dir"),
-            cache_db_path=_d("cache_db_path"),
+            d_time_dims=model["d_time_dims"],
+            d_score_diff_dims=model["d_score_diff_dims"],
+            d_points_total_dims=model["d_points_total_dims"],
+            d_action_dims=model["d_action_dims"],
+            d_player_dims=model["d_player_dims"],
+            d_team_dims=model["d_team_dims"],
+            n_heads=model["n_heads"],
+            n_layers=model["n_layers"],
+            dropout=model["dropout"],
+            max_sequence_length=model["max_sequence_length"],
+            num_action_categories=model["num_action_categories"],
+            num_players=model["num_players"],
+            num_teams=model["num_teams"],
+            batch_size=training["batch_size"],
+            learning_rate=training["learning_rate"],
+            weight_decay=training["weight_decay"],
+            loss_ema_decay=training["loss_ema_decay"],
+            loss_weights=training["loss_weights"],
+            epochs=training["epochs"],
+            device_str=training["device"],
+            checkpoint_dir=training["checkpoint_dir"],
+            cache_db_path=data["cache_db_path"],
         )

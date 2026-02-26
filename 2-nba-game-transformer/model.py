@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 
 from config import TransformerConfig
-from fourier_features import SinusoidalEncoding
+from fourier_features import LogSinusoidalEncoding, SinusoidalEncoding
 
 
 class StreamMLP(nn.Module):
@@ -82,8 +82,9 @@ class CausalNBATransformer(nn.Module):
         self.slice_team = boundaries[5]
 
         # ---- Input embedding streams (each with its own width) ----
-        self.time_encoding = SinusoidalEncoding(
-            range_max=5760,
+        self.time_encoding = LogSinusoidalEncoding(
+            min_period=1.0,
+            max_period=5760.0,
             d_fourier=config.d_time_dims,
         )
         self.score_diff_encoding = SinusoidalEncoding(
@@ -145,24 +146,6 @@ class CausalNBATransformer(nn.Module):
         self.next_scorer_head = nn.Linear(config.d_model, 3)  # home/away/neither
         self.score_delta_head = nn.Linear(config.d_model, 1)  # regression
         self.final_margin_head = nn.Linear(config.d_model, 1)  # final score diff
-
-        # ---- Causal mask cache ----
-        self._cached_causal_mask: torch.Tensor | None = None
-        self._cached_mask_len: int = -1
-
-    def _get_causal_mask(
-        self, sequence_length: int, device: torch.device
-    ) -> torch.Tensor:
-        """Get the causal mask, using a cache when possible."""
-        if self._cached_mask_len != sequence_length or (
-            self._cached_causal_mask is not None
-            and self._cached_causal_mask.device != device
-        ):
-            self._cached_causal_mask = nn.Transformer.generate_square_subsequent_mask(
-                sequence_length, device=device
-            )
-            self._cached_mask_len = sequence_length
-        return self._cached_causal_mask
 
     def _extract_slice(
         self, tensor: torch.Tensor, stream_slice: tuple[int, int]
@@ -233,12 +216,9 @@ class CausalNBATransformer(nn.Module):
         tokens = self.input_dropout(self.input_norm(tokens))
 
         # ---- Causal mask ----
-        causal_mask = self._get_causal_mask(T, device=tokens.device)
-
-        # ---- Transformer encoder ----
         hidden_states = self.transformer_encoder(
             tokens,
-            mask=causal_mask,
+            is_causal=True,
             src_key_padding_mask=padding_mask,
         )
 

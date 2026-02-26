@@ -81,27 +81,6 @@ def prune_old_checkpoints(
             logger.info("Pruned old checkpoint: %s", p.name)
 
 
-@torch.no_grad()
-def precompute_target_embeddings(
-    dataset: NBAGameDataset, model: CausalNBATransformer
-) -> None:
-    """Precompute sinusoidal target embeddings and store in each sample dict.
-
-    Must be called while the model is still on CPU (before .to(device)).
-    SinusoidalEncoding is deterministic (sin/cos of fixed frequencies), so
-    encoding targets once eliminates redundant per-batch computation.
-    """
-    stream_encoders = [
-        ("target_game_clock", model.time_encoding),
-        ("target_score_diff", model.score_diff_encoding),
-        ("target_points_total", model.points_total_encoding),
-    ]
-    for sample in dataset._samples:
-        for key, encoder in stream_encoders:
-            sample[f"{key}_emb"] = encoder(sample[key])
-    logger.info("Precomputed sinusoidal target embeddings for %d samples", len(dataset))
-
-
 TASK_NAMES = [
     "cos_clock",
     "cos_pts_diff",
@@ -147,15 +126,26 @@ def compute_multi_task_loss(
 
     # ---- Sinusoidal stream losses (cosine similarity via per-stream heads) ----
     sinusoidal_streams = [
-        ("cos_clock", "target_game_clock_emb", "pred_time"),
-        ("cos_pts_diff", "target_score_diff_emb", "pred_score_diff"),
-        ("cos_pts", "target_points_total_emb", "pred_points_total"),
+        ("cos_clock", "target_game_clock", "pred_time", model.time_encoding),
+        (
+            "cos_pts_diff",
+            "target_score_diff",
+            "pred_score_diff",
+            model.score_diff_encoding,
+        ),
+        (
+            "cos_pts",
+            "target_points_total",
+            "pred_points_total",
+            model.points_total_encoding,
+        ),
     ]
 
     has_active = active_mask.any()
 
-    for name, target_key, pred_key in sinusoidal_streams:
-        target_emb = batch[target_key].to(device, non_blocking=True)
+    for name, target_key, pred_key, encoder in sinusoidal_streams:
+        target_raw = batch[target_key].to(device, non_blocking=True)
+        target_emb = encoder(target_raw)
         pred = outputs[pred_key]
 
         if has_active:
@@ -374,10 +364,21 @@ def evaluate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train base NBA Transformer")
-    parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--limit-games", type=int, default=None)
-    parser.add_argument("--config", type=str, default=None)
-    parser.add_argument("--compile", action="store_true", help="Use torch.compile")
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+    )
+    parser.add_argument(
+        "--limit-games",
+        type=int,
+        default=None,
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+    )
     args = parser.parse_args()
 
     config = TransformerConfig.from_yaml(
@@ -461,18 +462,16 @@ def main() -> None:
 
     # Model
     model = CausalNBATransformer(config)
-    precompute_target_embeddings(dataset, model)
     model = model.to(device)
     total_params = sum(p.numel() for p in model.parameters())
     logger.info("Model parameters: %s", f"{total_params:,}")
 
     # Optional torch.compile
-    if args.compile:
-        try:
-            model = torch.compile(model)
-            logger.info("torch.compile enabled")
-        except Exception as e:
-            logger.warning("torch.compile failed, running without: %s", e)
+    try:
+        model = torch.compile(model)
+        logger.info("torch.compile enabled")
+    except Exception as e:
+        logger.warning("torch.compile failed, running without: %s", e)
 
     # Optimizer + Scheduler
     optimizer = torch.optim.AdamW(

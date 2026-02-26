@@ -5,24 +5,24 @@ data:
   backoff_base_seconds: 2.0
 
 model:
-  # Per-stream embedding dimensions (concatenated to form d_model = 1024)
-  d_time_dims: 256       # game clock — important context
-  d_score_diff_dims: 192 # highest weight (3.0), core game state
-  d_points_total_dims: 128
-  d_action_dims: 128     # what happened
-  d_player_dims: 256     # high cardinality (5000+)
-  d_team_dims: 64        # low cardinality (30 teams)
+  # Per-stream embedding dimensions (concatenated to form d_model = 512)
+  d_time_dims: 128       # log-spaced fourier — second-level resolution
+  d_score_diff_dims: 96  # ~1 pt resolution over ±48 range
+  d_points_total_dims: 64
+  d_action_dims: 64      # 32 categories
+  d_player_dims: 128     # high cardinality (5000+)
+  d_team_dims: 32        # low cardinality (30 teams)
   # Architecture
   n_heads: 8
   n_layers: 6
   dropout: 0.1
-  max_sequence_length: 600
+  max_sequence_length: 1200
   num_action_categories: 32
   num_players: 5000
   num_teams: 40
 
 training:
-  batch_size: 64
+  batch_size: 16
   learning_rate: 0.00025
   weight_decay: 0.01
   loss_ema_decay: 0.99
