@@ -41,8 +41,8 @@ class StreamMLP(nn.Module):
         self,
         d_input: int,
         d_output: int,
-        expansion: int = 2,
-        dropout: float = 0.1,
+        expansion: int,
+        dropout: float,
     ) -> None:
         super().__init__()
         d_hidden = d_output * expansion
@@ -156,6 +156,7 @@ class CausalNBATransformer(nn.Module):
         self.head_time = StreamMLP(
             config.d_model,
             config.d_time_dims,
+            expansion=2,
             dropout=config.dropout,
         )
 

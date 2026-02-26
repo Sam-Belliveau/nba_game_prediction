@@ -3,6 +3,8 @@ data:
   request_delay_seconds: 1.0
   max_retries: 12
   backoff_base_seconds: 2.0
+  max_backoff_seconds: 600.0
+  request_timeout: 30
 
 model:
   # Per-stream embedding dimensions (concatenated to form d_model)
@@ -34,6 +36,7 @@ training:
   epochs: 50
   device: "auto" # auto -> mps if available, else cpu
   checkpoint_dir: "checkpoints"
+  log_interval: 10
   loss_weights:
     cos_clock: 2.0
     ce_pts_diff: 5.0
@@ -48,4 +51,6 @@ training:
 heads:
   pmf_bins: 100
   win_prob_hidden: 128
+  win_prob_dropout: 0.1
   player_points_hidden: 256
+  player_points_dropout: 0.1

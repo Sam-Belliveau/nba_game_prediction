@@ -270,7 +270,7 @@ def train_one_epoch(
     loss_ema: dict[str, float],
     ema_decay: float,
     loss_weights: dict[str, float],
-    log_interval: int = 10,
+    log_interval: int,
     gui: TrainingGUI | None = None,
 ) -> float:
     model.train()
@@ -627,6 +627,7 @@ def main() -> None:
             loss_ema,
             config.loss_ema_decay,
             config.loss_weights,
+            log_interval=config.log_interval,
             gui=gui,
         )
         epoch_time = time.monotonic() - epoch_start

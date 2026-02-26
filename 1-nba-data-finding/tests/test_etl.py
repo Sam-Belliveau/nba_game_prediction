@@ -422,6 +422,9 @@ class TestFetcherRetry:
             rate_limiter=limiter,
             max_retries=2,
             backoff_base_seconds=0.1,
+            infinite_patience=False,
+            max_backoff_seconds=600.0,
+            request_timeout=30,
         )
 
         call_count = 0
@@ -447,6 +450,9 @@ class TestFetcherRetry:
             rate_limiter=limiter,
             max_retries=1,
             backoff_base_seconds=0.1,
+            infinite_patience=False,
+            max_backoff_seconds=600.0,
+            request_timeout=30,
         )
 
         def always_fails():

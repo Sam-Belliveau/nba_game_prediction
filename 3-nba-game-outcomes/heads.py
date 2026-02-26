@@ -18,7 +18,7 @@ class WinProbabilityHead(nn.Module):
     Trained via BCE loss against the binary game outcome.
     """
 
-    def __init__(self, d_model: int, hidden_dim: int = 128) -> None:
+    def __init__(self, d_model: int, hidden_dim: int) -> None:
         super().__init__()
         self.network = nn.Sequential(
             nn.LayerNorm(d_model),
@@ -60,8 +60,8 @@ class SliceAwareWinProbabilityHead(nn.Module):
         d_model: int,
         slice_score_diff: tuple[int, int],
         slice_points_total: tuple[int, int],
-        hidden_dim: int = 128,
-        dropout: float = 0.1,
+        hidden_dim: int,
+        dropout: float,
     ) -> None:
         super().__init__()
         self.slice_score_diff = slice_score_diff
@@ -157,8 +157,8 @@ class PlayerPointsPMFHead(nn.Module):
     def __init__(
         self,
         d_model: int,
-        hidden_dim: int = 256,
-        num_bins: int = 100,
+        hidden_dim: int,
+        num_bins: int,
     ) -> None:
         super().__init__()
         self.num_bins = num_bins

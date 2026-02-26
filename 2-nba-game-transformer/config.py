@@ -64,6 +64,7 @@ class TransformerConfig:
     epochs: int
     device_str: str
     checkpoint_dir: str
+    log_interval: int
 
     # Data
     cache_db_path: str
@@ -128,5 +129,6 @@ class TransformerConfig:
             epochs=training["epochs"],
             device_str=training["device"],
             checkpoint_dir=training["checkpoint_dir"],
+            log_interval=training["log_interval"],
             cache_db_path=data["cache_db_path"],
         )

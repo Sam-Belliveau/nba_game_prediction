@@ -25,11 +25,11 @@ class NBAFetcher:
     def __init__(
         self,
         rate_limiter: RateLimiter,
-        max_retries: int = 5,
-        backoff_base_seconds: float = 2.0,
-        infinite_patience: bool = False,
-        max_backoff_seconds: float = 600.0,
-        request_timeout: int = 30,
+        max_retries: int,
+        backoff_base_seconds: float,
+        infinite_patience: bool,
+        max_backoff_seconds: float,
+        request_timeout: int,
     ) -> None:
         self._rate_limiter = rate_limiter
         self._max_retries = max_retries

@@ -328,6 +328,7 @@ def main() -> None:
         backoff_base_seconds=config.backoff_base_seconds,
         infinite_patience=use_patience,
         max_backoff_seconds=config.max_backoff_seconds,
+        request_timeout=config.request_timeout,
     )
     event_transformer = EventTransformer()
 

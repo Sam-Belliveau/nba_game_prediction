@@ -13,13 +13,19 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 @dataclass(frozen=True, slots=True)
 class ETLConfig:
-    """All configurable parameters for data fetching and caching."""
+    """All configurable parameters for data fetching and caching.
 
-    cache_db_path: str = "data/nba_cache.db"
-    request_delay_seconds: float = 1.0
-    max_retries: int = 5
-    backoff_base_seconds: float = 2.0
-    max_backoff_seconds: float = 600.0
+    Every field is required — values come from config.yaml (the single
+    source of truth).  No defaults are provided so that a missing key
+    produces a clear error rather than a silent fallback.
+    """
+
+    cache_db_path: str
+    request_delay_seconds: float
+    max_retries: int
+    backoff_base_seconds: float
+    max_backoff_seconds: float
+    request_timeout: int
 
     @property
     def resolved_cache_db_path(self) -> pathlib.Path:
@@ -34,20 +40,12 @@ class ETLConfig:
         with open(config_path) as fh:
             raw = yaml.safe_load(fh)
 
-        # Build a defaults instance — we can't use cls.<field> directly
-        # because slots=True turns class-level defaults into descriptors.
-        defaults = cls()
-        data_section = raw.get("data", {})
+        data_section = raw["data"]
         return cls(
-            cache_db_path=data_section.get("cache_db_path", defaults.cache_db_path),
-            request_delay_seconds=data_section.get(
-                "request_delay_seconds", defaults.request_delay_seconds
-            ),
-            max_retries=data_section.get("max_retries", defaults.max_retries),
-            backoff_base_seconds=data_section.get(
-                "backoff_base_seconds", defaults.backoff_base_seconds
-            ),
-            max_backoff_seconds=data_section.get(
-                "max_backoff_seconds", defaults.max_backoff_seconds
-            ),
+            cache_db_path=data_section["cache_db_path"],
+            request_delay_seconds=data_section["request_delay_seconds"],
+            max_retries=data_section["max_retries"],
+            backoff_base_seconds=data_section["backoff_base_seconds"],
+            max_backoff_seconds=data_section["max_backoff_seconds"],
+            request_timeout=data_section["request_timeout"],
         )
