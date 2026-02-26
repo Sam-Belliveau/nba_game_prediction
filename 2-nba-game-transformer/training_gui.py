@@ -47,6 +47,8 @@ class _DashboardState:
 
         # Per-task raw loss histories: {task_name: [values]}
         self.task_histories: dict[str, list[float]] = {}
+        # Per-task EMA histories: {task_name: [ema_values]} (snapshot at each log step)
+        self.task_ema_histories: dict[str, list[float]] = {}
         # Current loss EMA (squared) snapshot for normalization + stats display
         self.loss_ema: dict[str, float] = {}
 
@@ -82,6 +84,7 @@ class _DashboardState:
                     "valSteps": self.val_steps,
                     "valLosses": self.val_losses,
                     "taskHistories": self.task_histories,
+                    "taskEmaHistories": self.task_ema_histories,
                     "lossEma": self.loss_ema,
                     "epochTime": self.epoch_time,
                     "lastTrainLoss": self.last_train_loss,
@@ -217,8 +220,12 @@ class TrainingGUI:
                     if name not in self._state.task_histories:
                         self._state.task_histories[name] = []
                     self._state.task_histories[name].append(raw_val)
-                # Snapshot current EMA for frontend normalization
+                # Snapshot current per-task EMA values for the smoothed history
                 if loss_ema:
+                    for name, ema_sq in loss_ema.items():
+                        if name not in self._state.task_ema_histories:
+                            self._state.task_ema_histories[name] = []
+                        self._state.task_ema_histories[name].append(ema_sq)
                     self._state.loss_ema = dict(loss_ema)
 
     def on_epoch_end(
@@ -391,12 +398,12 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div class="chart-container">
-  <h2>Per-Task Normalized Losses (raw / RMS EMA)</h2>
+  <h2>Per-Task Smoothed Loss (EMA / current RMS EMA)</h2>
   <canvas id="taskChart" height="110"></canvas>
 </div>
 
 <div class="chart-container">
-  <h2>Total Weighted Loss (train + val)</h2>
+  <h2>Total Weighted Loss / Current EMA (train + val)</h2>
   <canvas id="totalChart" height="70"></canvas>
 </div>
 
@@ -499,7 +506,7 @@ const totalChart = new Chart(totalCtx, {
         grid: { color: 'rgba(166,173,200,0.08)' },
       },
       y: {
-        title: { display: true, text: 'Loss', color: '#a6adc8', font: { size: 10 } },
+        title: { display: true, text: 'Loss / Current EMA', color: '#a6adc8', font: { size: 10 } },
         ticks: { color: '#a6adc8', font: { size: 9 } },
         grid: { color: 'rgba(166,173,200,0.08)' },
       },
@@ -556,11 +563,11 @@ async function poll() {
       }
     }
 
-    // ── Per-task chart (normalize all points by current/latest EMA) ──
-    const th = d.taskHistories || {};
+    // ── Per-task chart (plot EMA history / current RMS EMA) ──
+    const teh = d.taskEmaHistories || {};
     const ema = d.lossEma || {};
     const steps = d.trainSteps || [];
-    for (const [name, rawValues] of Object.entries(th)) {
+    for (const [name, emaValues] of Object.entries(teh)) {
       if (!knownTasks.has(name)) {
         knownTasks.add(name);
         taskChart.data.datasets.push({
@@ -575,17 +582,23 @@ async function poll() {
       }
       const ds = taskChart.data.datasets.find(ds => ds.label === name);
       if (ds) {
-        // Normalize: raw / sqrt(EMA(loss²)) using latest EMA
-        const emaSq = ema[name];
-        const scale = (emaSq && emaSq > 0) ? Math.sqrt(emaSq) : 1;
-        ds.data = rawValues.map((v, i) => ({x: steps[i] || i, y: v / scale}));
+        // Normalize: sqrt(EMA(loss²) at each step) / sqrt(current EMA(loss²))
+        const curEmaSq = ema[name];
+        const curScale = (curEmaSq && curEmaSq > 0) ? Math.sqrt(curEmaSq) : 1;
+        ds.data = emaValues.map((emaSq, i) => {
+          const smoothed = (emaSq && emaSq > 0) ? Math.sqrt(emaSq) : 0;
+          return {x: steps[i] || i, y: smoothed / curScale};
+        });
       }
     }
     taskChart.update('none');
 
-    // ── Total loss chart ──
-    const trainPts = d.trainSteps.map((s, i) => ({x: s, y: d.trainLosses[i]}));
-    const valPts = d.valSteps.map((s, i) => ({x: s, y: d.valLosses[i]}));
+    // ── Total loss chart (normalize by current total EMA) ──
+    // Compute a current scale from average of per-task scales (approximation)
+    const lastTrainLoss = d.trainLosses.length > 0 ? d.trainLosses[d.trainLosses.length - 1] : 1;
+    const currentScale = lastTrainLoss > 0 ? lastTrainLoss : 1;
+    const trainPts = d.trainSteps.map((s, i) => ({x: s, y: d.trainLosses[i] / currentScale}));
+    const valPts = d.valSteps.map((s, i) => ({x: s, y: d.valLosses[i] / currentScale}));
     totalChart.data.datasets[0].data = trainPts;
     totalChart.data.datasets[1].data = valPts;
     totalChart.update('none');
