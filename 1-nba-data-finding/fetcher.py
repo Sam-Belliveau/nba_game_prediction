@@ -124,7 +124,10 @@ class NBAFetcher:
         while True:
             await self._rate_limiter.wait()
             try:
-                result = await asyncio.to_thread(api_call)
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(api_call),
+                    timeout=self._timeout + 10,
+                )
                 self._rate_limiter.signal_success()
                 return result
             except Exception as exc:

@@ -603,6 +603,40 @@ class TestFetcherRetry:
         with pytest.raises(FetchError):
             await fetcher._call_with_retry(always_fails)
 
+    @pytest.mark.asyncio
+    async def test_hanging_call_times_out(self) -> None:
+        """A call that hangs forever should be killed by asyncio.wait_for."""
+        from fetcher import FetchError, NBAFetcher
+
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.05,
+            max_backoff_seconds=0.1,
+        )
+        fetcher = NBAFetcher(
+            rate_limiter=limiter,
+            max_retries=1,
+            backoff_base_seconds=0.05,
+            infinite_patience=False,
+            max_backoff_seconds=0.1,
+            request_timeout=1,  # 1s timeout → wait_for fires at 11s
+        )
+
+        def hangs_forever():
+            import time as _time
+
+            _time.sleep(60)  # simulate a hung HTTP request
+
+        start = time.monotonic()
+        with pytest.raises(FetchError):
+            await fetcher._call_with_retry(hangs_forever)
+        elapsed = time.monotonic() - start
+
+        # Should fail after ~2 attempts × ~11s timeout, not hang for 60s+
+        assert elapsed < 30, (
+            f"Hanging call took {elapsed:.1f}s — expected < 30s with timeout=1"
+        )
+
 
 # =====================================================================
 # SubTypeCategory Mapping Tests
