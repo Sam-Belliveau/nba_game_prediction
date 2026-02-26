@@ -18,15 +18,9 @@ wheels/
 
 # ── Data & cache (generated at runtime) ────────────────
 data/
-*.db
-*.sqlite3
 *.parquet
 
 # ── Model checkpoints & training artifacts ─────────────
-checkpoints/
-*.pt
-*.pth
-*.ckpt
 
 # ── Logs & metrics ─────────────────────────────────────
 logs/
