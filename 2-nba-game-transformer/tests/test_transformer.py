@@ -2,12 +2,11 @@
 
 Covers:
   - SinusoidalEncoding shape and properties
-  - Embedding shapes (including right-sized PeriodEmbedding)
   - Concatenated token formation
   - Causal mask correctness
   - Full model forward + backward pass with new architecture
   - Per-stream MLP head outputs
-  - Auxiliary game-state head outputs
+  - Auxiliary game-state head outputs (including final_margin)
   - StreamMLP shape verification
 """
 
@@ -26,7 +25,7 @@ if str(TRANSFORMER_DIR) not in sys.path:
 
 from config import TransformerConfig, resolve_device
 from fourier_features import SinusoidalEncoding
-from model import CausalNBATransformer, PeriodEmbedding, StreamMLP
+from model import CausalNBATransformer, StreamMLP
 
 
 # Use CPU for deterministic, fast testing
@@ -39,19 +38,14 @@ TEST_CONFIG = TransformerConfig(
     d_action_dims=16,
     d_player_dims=24,
     d_team_dims=16,
-    d_sub_type_dims=8,
-    d_period_dims=8,
-    # d_model inferred = 32+32+24+16+24+16+8+8 = 160
-    n_heads=8,  # 160 / 8 = 20 per head ✓
+    # d_model inferred = 32+32+24+16+24+16 = 144
+    n_heads=8,  # 144 / 8 = 18 per head ✓
     n_layers=2,
     dropout=0.0,
     max_sequence_length=20,
     num_action_categories=32,
     num_players=100,
-    num_sub_types=66,
     num_teams=40,
-    num_periods=8,
-    d_embed_period=8,
     device_str="cpu",
 )
 
@@ -67,8 +61,6 @@ def sample_batch() -> dict[str, torch.Tensor]:
         "action_ids": torch.randint(0, 30, (BATCH_SIZE, SEQ_LEN)),
         "player_ids": torch.randint(0, 100, (BATCH_SIZE, SEQ_LEN)),
         "score_diff": torch.randn(BATCH_SIZE, SEQ_LEN) * 10,
-        "period_ids": torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN)),
-        "sub_type_ids": torch.randint(0, 64, (BATCH_SIZE, SEQ_LEN)),
         "team_ids": torch.randint(0, 40, (BATCH_SIZE, SEQ_LEN)),
         "points_total": torch.randint(0, 50, (BATCH_SIZE, SEQ_LEN)).float(),
         "padding_mask": torch.zeros(BATCH_SIZE, SEQ_LEN, dtype=torch.bool),
@@ -114,32 +106,20 @@ class TestSinusoidalEncoding:
 
 
 # =====================================================================
-# Embeddings
-# =====================================================================
-
-
-class TestEmbeddings:
-    def test_period_embedding_shape(self) -> None:
-        emb = PeriodEmbedding(num_periods=8, d_model=64, d_embed=16)
-        ids = torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN))
-        assert emb(ids).shape == (BATCH_SIZE, SEQ_LEN, 64)
-
-
-# =====================================================================
 # StreamMLP
 # =====================================================================
 
 
 class TestStreamMLP:
     def test_output_shape(self) -> None:
-        mlp = StreamMLP(d_input=160, d_output=32)
-        x = torch.randn(BATCH_SIZE, SEQ_LEN, 160)
+        mlp = StreamMLP(d_input=144, d_output=32)
+        x = torch.randn(BATCH_SIZE, SEQ_LEN, 144)
         assert mlp(x).shape == (BATCH_SIZE, SEQ_LEN, 32)
 
     def test_different_stream_sizes(self) -> None:
         for d_out in [8, 16, 32, 64, 128]:
-            mlp = StreamMLP(d_input=160, d_output=d_out)
-            x = torch.randn(2, 5, 160)
+            mlp = StreamMLP(d_input=144, d_output=d_out)
+            x = torch.randn(2, 5, 144)
             assert mlp(x).shape == (2, 5, d_out)
 
 
@@ -186,8 +166,6 @@ class TestCausalNBATransformer:
             + TEST_CONFIG.d_action_dims
             + TEST_CONFIG.d_player_dims
             + TEST_CONFIG.d_team_dims
-            + TEST_CONFIG.d_sub_type_dims
-            + TEST_CONFIG.d_period_dims
         )
 
     def test_output_shapes(self, sample_batch: dict[str, torch.Tensor]) -> None:
@@ -229,20 +207,11 @@ class TestCausalNBATransformer:
             SEQ_LEN,
             TEST_CONFIG.num_teams,
         )
-        assert outputs["logits_sub_type"].shape == (
-            BATCH_SIZE,
-            SEQ_LEN,
-            TEST_CONFIG.num_sub_types,
-        )
-        assert outputs["logits_period"].shape == (
-            BATCH_SIZE,
-            SEQ_LEN,
-            TEST_CONFIG.num_periods,
-        )
 
         # Auxiliary heads
         assert outputs["logits_next_scorer"].shape == (BATCH_SIZE, SEQ_LEN, 3)
         assert outputs["pred_score_delta"].shape == (BATCH_SIZE, SEQ_LEN, 1)
+        assert outputs["pred_final_margin"].shape == (BATCH_SIZE, SEQ_LEN, 1)
 
         # Hidden states
         assert outputs["hidden_states"].shape == (BATCH_SIZE, SEQ_LEN, d_model)
@@ -283,7 +252,11 @@ class TestCausalNBATransformer:
         sd_targets = torch.randn(BATCH_SIZE, SEQ_LEN)
         sd_loss = torch.nn.functional.mse_loss(sd_pred, sd_targets)
 
-        total_loss = ce_loss + cos_loss + ns_loss + sd_loss
+        fm_pred = outputs["pred_final_margin"].squeeze(-1)
+        fm_targets = torch.randn(BATCH_SIZE, SEQ_LEN)
+        fm_loss = torch.nn.functional.smooth_l1_loss(fm_pred, fm_targets)
+
+        total_loss = ce_loss + cos_loss + ns_loss + sd_loss + fm_loss
         total_loss.backward()
 
         has_grad = any(
@@ -324,8 +297,6 @@ class TestCausalNBATransformer:
             model.slice_action,
             model.slice_player,
             model.slice_team,
-            model.slice_sub_type,
-            model.slice_period,
         ]
         # Check contiguous and covering
         assert slices[0][0] == 0
@@ -336,10 +307,12 @@ class TestCausalNBATransformer:
     def test_kwargs_absorbs_extra_inputs(
         self, sample_batch: dict[str, torch.Tensor]
     ) -> None:
-        """Model should accept x_legacy/y_legacy via **kwargs without error."""
+        """Model should accept period_ids/sub_type_ids via **kwargs without error."""
         model = CausalNBATransformer(TEST_CONFIG)
         extra_batch = {
             **sample_batch,
+            "period_ids": torch.randint(1, 5, (BATCH_SIZE, SEQ_LEN)),
+            "sub_type_ids": torch.randint(0, 64, (BATCH_SIZE, SEQ_LEN)),
             "x_legacy": torch.randn(BATCH_SIZE, SEQ_LEN),
             "y_legacy": torch.randn(BATCH_SIZE, SEQ_LEN),
         }
@@ -357,6 +330,7 @@ class TestCausalNBATransformer:
         model = CausalNBATransformer(TEST_CONFIG)
         assert model.next_scorer_head.in_features == TEST_CONFIG.d_model
         assert model.score_delta_head.in_features == TEST_CONFIG.d_model
+        assert model.final_margin_head.in_features == TEST_CONFIG.d_model
 
     def test_categorical_heads_receive_full_context(self) -> None:
         """Categorical readout heads should use full d_model, not a slice."""
@@ -364,8 +338,6 @@ class TestCausalNBATransformer:
         assert model.readout_action.in_features == TEST_CONFIG.d_model
         assert model.readout_player.in_features == TEST_CONFIG.d_model
         assert model.readout_team.in_features == TEST_CONFIG.d_model
-        assert model.readout_sub_type.in_features == TEST_CONFIG.d_model
-        assert model.readout_period.in_features == TEST_CONFIG.d_model
 
 
 # =====================================================================

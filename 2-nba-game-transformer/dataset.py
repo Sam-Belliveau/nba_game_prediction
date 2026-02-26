@@ -3,16 +3,10 @@
 All games are preloaded into memory at init time for maximum throughput.
 Player and team vocabularies are built automatically (raw_id → compact index).
 
-Features removed (redundant/derivable):
-    - is_field_goal (derivable from action_category)
-    - shot_result (derivable from action_category)
-    - shot_value (derivable from action_category)
-    - location (constant per team per game)
-    - shot_distance (derivable from x_legacy, y_legacy)
-
 Auxiliary targets for outcome-oriented hidden states:
     - target_next_scorer: which team scores next (home=0, away=1, neither=2)
     - target_score_delta: score_diff change in next 10 events
+    - target_final_margin: game's final score differential
 """
 
 from __future__ import annotations
@@ -31,7 +25,7 @@ ETL_DIR = pathlib.Path(__file__).resolve().parent.parent / "1-nba-data-finding"
 if str(ETL_DIR) not in sys.path:
     sys.path.insert(0, str(ETL_DIR))
 
-from schema import ActionCategory, SubTypeCategory
+from schema import ActionCategory
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +41,6 @@ _SCORING_ACTIONS = frozenset(
 # Padding values for each feature
 _PAD = {
     "action_category": ActionCategory.PADDING.value,  # 31
-    "sub_type": SubTypeCategory.PADDING.value,  # 65
-    "period": 0,  # 0 = padding
     "player_id": 0,
     "team_id": 0,
     "continuous": 0.0,
@@ -176,7 +168,7 @@ class NBAGameDataset(Dataset):
             rows = conn.execute(
                 """
                 SELECT game_clock_seconds, action_category, player1_id,
-                       score_differential, period, sub_type_category, team_id,
+                       score_differential, team_id,
                        x_legacy, y_legacy, points_total
                 FROM events
                 WHERE game_id = ?
@@ -196,13 +188,10 @@ class NBAGameDataset(Dataset):
             # Determine home team for this game
             home_team_raw = home_team_lookup.get(game_id, 0)
 
-            # Pre-allocate lists
             game_clock = []
             action_ids = []
             player_ids = []
             score_diff = []
-            periods = []
-            sub_types = []
             team_ids = []
             x_legacys = []
             y_legacys = []
@@ -214,13 +203,11 @@ class NBAGameDataset(Dataset):
                 action_ids.append(r[1])
                 player_ids.append(p_vocab.get(r[2], 0))
                 score_diff.append(float(r[3]))
-                periods.append(r[4])
-                sub_types.append(r[5])
-                team_ids.append(t_vocab.get(r[6], 0))
-                x_legacys.append(float(r[7]))
-                y_legacys.append(float(r[8]))
-                points_totals.append(float(r[9]))
-                raw_team_ids.append(r[6])
+                team_ids.append(t_vocab.get(r[4], 0))
+                x_legacys.append(float(r[5]))
+                y_legacys.append(float(r[6]))
+                points_totals.append(float(r[7]))
+                raw_team_ids.append(r[4])
 
             # --- Compute auxiliary targets before padding ---
             # target_next_scorer: for position i, scan forward from i+1 to find
@@ -243,19 +230,23 @@ class NBAGameDataset(Dataset):
                 future_idx = min(i + 10, actual_len - 1)
                 score_delta.append(score_diff[future_idx] - score_diff[i])
 
+            # target_final_margin: the game's final score_diff (constant for
+            # every position so the model learns to predict eventual outcome)
+            final_margin = score_diff[actual_len - 1]
+            final_margin_list = [final_margin] * actual_len
+
             # Pad
             game_clock += [_PAD["continuous"]] * pad_len
             action_ids += [_PAD["action_category"]] * pad_len
             player_ids += [_PAD["player_id"]] * pad_len
             score_diff += [_PAD["continuous"]] * pad_len
-            periods += [_PAD["period"]] * pad_len
-            sub_types += [_PAD["sub_type"]] * pad_len
             team_ids += [_PAD["team_id"]] * pad_len
             x_legacys += [_PAD["continuous"]] * pad_len
             y_legacys += [_PAD["continuous"]] * pad_len
             points_totals += [_PAD["continuous"]] * pad_len
             next_scorer += [2] * pad_len  # pad with "neither"
             score_delta += [0.0] * pad_len
+            final_margin_list += [0.0] * pad_len
 
             # Input: positions 0..T-2, Target: positions 1..T-1
             sl = slice(None, -1)  # [:-1]
@@ -271,8 +262,6 @@ class NBAGameDataset(Dataset):
                 "action_ids": torch.tensor(action_ids[sl], dtype=torch.long),
                 "player_ids": torch.tensor(player_ids[sl], dtype=torch.long),
                 "score_diff": torch.tensor(score_diff[sl], dtype=torch.float32),
-                "period_ids": torch.tensor(periods[sl], dtype=torch.long),
-                "sub_type_ids": torch.tensor(sub_types[sl], dtype=torch.long),
                 "team_ids": torch.tensor(team_ids[sl], dtype=torch.long),
                 "x_legacy": torch.tensor(x_legacys[sl], dtype=torch.float32),
                 "y_legacy": torch.tensor(y_legacys[sl], dtype=torch.float32),
@@ -281,8 +270,6 @@ class NBAGameDataset(Dataset):
                 "target_actions": torch.tensor(action_ids[tl], dtype=torch.long),
                 "target_players": torch.tensor(player_ids[tl], dtype=torch.long),
                 "target_teams": torch.tensor(team_ids[tl], dtype=torch.long),
-                "target_sub_types": torch.tensor(sub_types[tl], dtype=torch.long),
-                "target_periods": torch.tensor(periods[tl], dtype=torch.long),
                 "target_game_clock": torch.tensor(game_clock[tl], dtype=torch.float32),
                 "target_score_diff": torch.tensor(score_diff[tl], dtype=torch.float32),
                 "target_points_total": torch.tensor(
@@ -292,6 +279,9 @@ class NBAGameDataset(Dataset):
                 "target_next_scorer": torch.tensor(next_scorer[tl], dtype=torch.long),
                 "target_score_delta": torch.tensor(
                     score_delta[tl], dtype=torch.float32
+                ),
+                "target_final_margin": torch.tensor(
+                    final_margin_list[tl], dtype=torch.float32
                 ),
                 # --- Mask ---
                 "padding_mask": torch.tensor(padding_mask, dtype=torch.bool),

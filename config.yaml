@@ -6,14 +6,12 @@ data:
 
 model:
   # Per-stream embedding dimensions (concatenated to form d_model = 1024)
-  d_time_dims: 192
-  d_score_diff_dims: 256
-  d_points_total_dims: 192
-  d_action_dims: 96
-  d_player_dims: 160
-  d_team_dims: 64
-  d_sub_type_dims: 32
-  d_period_dims: 32
+  d_time_dims: 256       # game clock — important context
+  d_score_diff_dims: 192 # highest weight (3.0), core game state
+  d_points_total_dims: 128
+  d_action_dims: 128     # what happened
+  d_player_dims: 256     # high cardinality (5000+)
+  d_team_dims: 64        # low cardinality (30 teams)
   # Architecture
   n_heads: 8
   n_layers: 6
@@ -21,29 +19,26 @@ model:
   max_sequence_length: 600
   num_action_categories: 32
   num_players: 5000
-  num_sub_types: 66
   num_teams: 40
-  num_periods: 8
 
 training:
-  batch_size: 32
-  learning_rate: 0.0003
+  batch_size: 64
+  learning_rate: 0.00025
   weight_decay: 0.01
   loss_ema_decay: 0.99
   epochs: 50
   device: "auto" # auto -> mps if available, else cpu
   checkpoint_dir: "checkpoints"
   loss_weights:
-    cos_clock: 1.0
-    cos_pts_diff: 3.0
-    cos_pts: 2.5
-    ce_action: 1.5
-    ce_player: 0.3
+    cos_clock: 2.0
+    cos_pts_diff: 5.0
+    cos_pts: 5.0
+    ce_action: 2.0
+    ce_player: 1.0
     ce_team: 1.0
-    ce_sub_type: 0.1
-    ce_period: 0.05
-    aux_next_scorer: 1.5
-    aux_score_delta: 2.0
+    aux_next_scorer: 0.5
+    aux_score_delta: 0.5
+    aux_final_margin: 0.2
 
 heads:
   pmf_bins: 100

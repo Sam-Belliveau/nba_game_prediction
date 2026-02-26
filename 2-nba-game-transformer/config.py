@@ -17,10 +17,9 @@ _DEFAULT_LOSS_WEIGHTS: dict[str, float] = {
     "ce_action": 1.5,
     "ce_player": 0.3,
     "ce_team": 1.0,
-    "ce_sub_type": 0.1,
-    "ce_period": 0.05,
     "aux_next_scorer": 1.5,
     "aux_score_delta": 2.0,
+    "aux_final_margin": 1.5,
 }
 
 
@@ -45,13 +44,11 @@ class TransformerConfig:
 
     # Per-stream embedding dimensions (concatenated to form d_model = 1024)
     d_time_dims: int = 192
-    d_score_diff_dims: int = 256
+    d_score_diff_dims: int = 192
     d_points_total_dims: int = 192
     d_action_dims: int = 96
     d_player_dims: int = 160
     d_team_dims: int = 64
-    d_sub_type_dims: int = 32
-    d_period_dims: int = 32
 
     # Architecture
     n_heads: int = 8
@@ -62,12 +59,7 @@ class TransformerConfig:
     num_players: int = 5000
 
     # Vocabulary sizes
-    num_sub_types: int = 66
     num_teams: int = 40  # 30 NBA teams + padding/unknown buffer
-    num_periods: int = 8  # 1-4 regulation + up to 3 OT + padding (0)
-    d_embed_period: int = (
-        16  # right-sized period embedding (projected to d_period_dims)
-    )
 
     # Training
     batch_size: int = 32
@@ -94,8 +86,6 @@ class TransformerConfig:
             + self.d_action_dims
             + self.d_player_dims
             + self.d_team_dims
-            + self.d_sub_type_dims
-            + self.d_period_dims
         )
 
     @property
@@ -148,18 +138,13 @@ class TransformerConfig:
             d_action_dims=_m("d_action_dims"),
             d_player_dims=_m("d_player_dims"),
             d_team_dims=_m("d_team_dims"),
-            d_sub_type_dims=_m("d_sub_type_dims"),
-            d_period_dims=_m("d_period_dims"),
             n_heads=_m("n_heads"),
             n_layers=_m("n_layers"),
             dropout=_m("dropout"),
             max_sequence_length=_m("max_sequence_length"),
             num_action_categories=_m("num_action_categories"),
             num_players=_m("num_players"),
-            num_sub_types=_m("num_sub_types"),
             num_teams=_m("num_teams"),
-            num_periods=_m("num_periods"),
-            d_embed_period=_m("d_embed_period"),
             batch_size=_t("batch_size"),
             learning_rate=_t("learning_rate"),
             weight_decay=_t("weight_decay"),

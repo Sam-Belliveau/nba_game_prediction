@@ -47,8 +47,6 @@ INPUT_KEYS = [
     "action_ids",
     "player_ids",
     "score_diff",
-    "period_ids",
-    "sub_type_ids",
     "team_ids",
     "points_total",
     "padding_mask",
@@ -111,10 +109,9 @@ TASK_NAMES = [
     "ce_action",
     "ce_player",
     "ce_team",
-    "ce_sub_type",
-    "ce_period",
     "aux_next_scorer",
     "aux_score_delta",
+    "aux_final_margin",
 ]
 
 
@@ -128,13 +125,13 @@ def compute_multi_task_loss(
     loss_weights: dict[str, float],
     log_this_step: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float] | None]:
-    """Compute the weighted, EMA-normalised multi-task loss (exp-space).
+    """Compute the weighted, RMS-normalised multi-task loss.
 
-    Normalisation works in exp-space to produce an upper-bound scale:
-        exp(loss) → EMA → ln(EMA)
-    By Jensen's inequality, ln(EMA(exp(loss))) ≥ EMA(loss), so the
-    normaliser tracks the upper envelope rather than the mean, preventing
-    over-scaling of noisy or spiky losses.
+    Normalisation uses RMS (root-mean-square) EMA:
+        EMA(loss²) → sqrt → scale
+    This is simpler and more stable than exp-space, handles large
+    losses without overflow, and naturally provides a scale that
+    tracks the magnitude of each task's loss.
 
     Each task is then weighted by its config-specified importance weight.
 
@@ -178,8 +175,6 @@ def compute_multi_task_loss(
         ("ce_action", "logits_action", "target_actions", 31),
         ("ce_player", "logits_player", "target_players", 0),
         ("ce_team", "logits_team", "target_teams", 0),
-        ("ce_sub_type", "logits_sub_type", "target_sub_types", 65),
-        ("ce_period", "logits_period", "target_periods", 0),
     ]
 
     for name, logit_key, target_key, ignore_idx in categorical_streams:
@@ -214,26 +209,37 @@ def compute_multi_task_loss(
         aux_sd_loss = torch.tensor(0.0, device=device)
     raw_losses.append(("aux_score_delta", aux_sd_loss))
 
-    # ---- Exp-space EMA normalise + weight and sum ----
+    # Final margin: Huber regression of game's final score_diff
+    pred_margin = outputs["pred_final_margin"].squeeze(-1)  # (B, T)
+    target_margin = batch["target_final_margin"].to(device, non_blocking=True)
+    if has_active:
+        aux_fm_loss = F.smooth_l1_loss(
+            pred_margin[active_mask], target_margin[active_mask]
+        )
+    else:
+        aux_fm_loss = torch.tensor(0.0, device=device)
+    raw_losses.append(("aux_final_margin", aux_fm_loss))
+
+    # ---- RMS EMA normalise + weight and sum ----
     weighted_parts: list[torch.Tensor] = []
     for name, raw in raw_losses:
         val = raw.detach().item()
-        exp_val = math.exp(val) if math.isfinite(val) else None
+        sq_val = val * val
 
-        # Update EMA in exp-space (seed on first step)
+        # Update EMA of squared loss (seed on first step)
         if name not in loss_ema:
-            if exp_val is not None and math.isfinite(exp_val):
-                loss_ema[name] = exp_val
+            if math.isfinite(sq_val):
+                loss_ema[name] = sq_val
         else:
-            if exp_val is not None and math.isfinite(exp_val):
-                loss_ema[name] = ema_decay * loss_ema[name] + (1 - ema_decay) * exp_val
+            if math.isfinite(sq_val):
+                loss_ema[name] = ema_decay * loss_ema[name] + (1 - ema_decay) * sq_val
 
-        # Convert back: ln(EMA_exp) gives upper-bound scale
-        ema_exp = loss_ema.get(name)
-        if ema_exp is not None and ema_exp > 0:
-            scale = max(math.log(ema_exp), 1e-8)
+        # RMS scale = sqrt(EMA(loss²))
+        ema_sq = loss_ema.get(name)
+        if ema_sq is not None and ema_sq > 0:
+            scale = math.sqrt(ema_sq)
         else:
-            scale = max(val, 1e-8)
+            scale = max(abs(val), 1e-8)
 
         weight = loss_weights.get(name, 1.0)
         weighted_parts.append(weight * raw / scale)
@@ -308,13 +314,17 @@ def train_one_epoch(
                 f"{k}={v:.4f}" for k, v in loss_dict.items() if k.startswith("aux_")
             )
 
-            def _ln_ema(k: str) -> str:
+            def _rms_ema(k: str) -> str:
                 v = loss_ema.get(k)
-                return f"{k}={math.log(v):.4f}" if v and v > 0 else f"{k}=n/a"
+                return f"{k}={math.sqrt(v):.4f}" if v and v > 0 else f"{k}=n/a"
 
-            ema_cos = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("cos_"))
-            ema_ce = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("ce_"))
-            ema_aux = " | ".join(_ln_ema(k) for k in TASK_NAMES if k.startswith("aux_"))
+            ema_cos = " | ".join(
+                _rms_ema(k) for k in TASK_NAMES if k.startswith("cos_")
+            )
+            ema_ce = " | ".join(_rms_ema(k) for k in TASK_NAMES if k.startswith("ce_"))
+            ema_aux = " | ".join(
+                _rms_ema(k) for k in TASK_NAMES if k.startswith("aux_")
+            )
             logger.info("     cos: %s", cos)
             logger.info(" ema cos: %s", ema_cos)
             logger.info("      ce: %s", ce)
