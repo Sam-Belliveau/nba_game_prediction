@@ -17,7 +17,6 @@ build/
 wheels/
 
 # ── Data & cache (generated at runtime) ────────────────
-data/
 *.parquet
 
 # ── Model checkpoints & training artifacts ─────────────
