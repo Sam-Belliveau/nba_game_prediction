@@ -32,9 +32,9 @@ model:
 
 training:
   batch_size: 16
-  learning_rate: 0.00025
+  learning_rate: 0.0003
   weight_decay: 0.01
-  loss_ema_decay: 0.99
+  loss_ema_decay: 0.95
   epochs: 50
   device: "auto" # auto -> mps if available, else cpu
   checkpoint_dir: "checkpoints"
