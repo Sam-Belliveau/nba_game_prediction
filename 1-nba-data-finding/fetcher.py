@@ -7,11 +7,17 @@ import time
 from typing import Any
 
 import pandas as pd
+from nba_api.library.http import NBAHTTP
 from nba_api.stats.endpoints import LeagueGameFinder, PlayByPlayV3
 
 from rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
+
+# Force the server to close the TCP connection after each response.
+# Without this, urllib3 reuses keep-alive connections — which go stale
+# after a rate-limit and cause the next request to hang.
+_HEADERS = {"Connection": "close"}
 
 
 class FetchError(Exception):
@@ -56,6 +62,7 @@ class NBAFetcher:
                 season_nullable=season,
                 season_type_nullable="Regular Season",
                 league_id_nullable="00",
+                headers=_HEADERS,
                 timeout=self._timeout,
             ).get_data_frames()[0]
         )
@@ -76,6 +83,7 @@ class NBAFetcher:
         df = self._call_with_retry(
             lambda: PlayByPlayV3(
                 game_id=game_id,
+                headers=_HEADERS,
                 timeout=self._timeout,
             ).get_data_frames()[0]
         )
@@ -92,6 +100,7 @@ class NBAFetcher:
                 season_nullable=season,
                 season_type_nullable="Regular Season",
                 league_id_nullable="00",
+                headers=_HEADERS,
                 timeout=self._timeout,
             ).get_data_frames()[0]
         )
@@ -101,12 +110,32 @@ class NBAFetcher:
     # Retry internals
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _reset_session() -> None:
+        """Close and discard the nba_api class-level requests.Session.
+
+        nba_api caches a single Session on NBAHTTP._session (class var).
+        After a rate-limit the pooled TCP connection goes stale, but the
+        session keeps reusing it.  Closing + resetting forces the next
+        call to create a brand-new session with a fresh TCP connection —
+        exactly what happens when you restart the script.
+        """
+        try:
+            old = NBAHTTP._session
+            if old is not None:
+                old.close()
+            NBAHTTP._session = None
+        except Exception:
+            pass
+
     def _call_with_retry(self, api_call: Any) -> pd.DataFrame:
         """Execute an API call with rate limiting and exponential backoff.
 
-        In normal mode, retries up to max_retries times.
-        In infinite_patience mode, never gives up — keeps doubling the
-        wait time (capped at max_backoff_seconds) until the API responds.
+        In normal mode, retries up to max_retries times with short backoff.
+        In infinite_patience mode, retries up to max_retries times but with
+        longer exponential backoff (capped at max_backoff_seconds). If all
+        retries are exhausted, raises FetchError so the caller can skip
+        to the next item rather than blocking forever.
         """
         attempt = 0
         while True:
@@ -115,16 +144,23 @@ class NBAFetcher:
                 return api_call()
             except Exception as exc:
                 attempt += 1
+                self._reset_session()
 
                 if self._infinite_patience:
+                    if attempt > self._max_retries:
+                        raise FetchError(
+                            f"API call failed after {attempt} attempts "
+                            f"(patience mode) — skipping"
+                        ) from exc
                     backoff = min(
                         self._backoff_base * (2**attempt),
                         self._max_backoff,
                     )
                     logger.warning(
-                        "API call failed (attempt %d, patience mode): %s. "
+                        "API call failed (attempt %d/%d, patience mode): %s. "
                         "Retrying in %.0fs...",
                         attempt,
+                        self._max_retries,
                         exc,
                         backoff,
                     )

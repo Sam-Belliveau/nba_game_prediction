@@ -196,7 +196,20 @@ def _fetch_single_season(
 
     # Step 3: Build metadata lookup
     logger.info("Building game metadata lookup for %s...", season)
-    metadata_lookup = _build_game_metadata_lookup(fetcher, season)
+    try:
+        metadata_lookup = _build_game_metadata_lookup(fetcher, season)
+    except FetchError as exc:
+        logger.error(
+            "Could not fetch metadata for season %s — skipping: %s",
+            season,
+            exc,
+        )
+        return {
+            "fetched": 0,
+            "failed": len(remaining_ids),
+            "skipped": 0,
+            "total_games": len(game_ids),
+        }
 
     # Step 4: Fetch each game
     fetched_count = 0
