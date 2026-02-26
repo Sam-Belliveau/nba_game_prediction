@@ -335,6 +335,9 @@ async def async_main(args: argparse.Namespace) -> None:
         max_backoff_seconds=config.max_backoff_seconds,
         request_timeout=config.request_timeout,
     )
+    # Wire session reset so the rate limiter resets the HTTP session
+    # exactly once per rate-limit event (before the backoff sleep).
+    rate_limiter._session_reset_callback = fetcher._reset_session
     event_transformer = EventTransformer()
 
     # Build the list of seasons to process

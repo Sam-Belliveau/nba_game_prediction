@@ -391,6 +391,71 @@ class TestAsyncRateLimiter:
         limiter.signal_success()
         assert limiter._consecutive_rate_limits == 0
 
+    @pytest.mark.asyncio
+    async def test_concurrent_callers_all_wait_for_backoff(self) -> None:
+        """All concurrent callers of signal_rate_limit must wait the full backoff."""
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.3,
+            max_backoff_seconds=600.0,
+        )
+
+        async def call_signal():
+            start = time.monotonic()
+            await limiter.signal_rate_limit()
+            return time.monotonic() - start
+
+        # Launch 4 concurrent callers — all should wait ~0.3s
+        results = await asyncio.gather(
+            call_signal(), call_signal(), call_signal(), call_signal()
+        )
+        for elapsed in results:
+            assert elapsed >= 0.25, (
+                f"Concurrent caller waited only {elapsed:.3f}s, "
+                f"expected >= 0.25s (backoff=0.3s)"
+            )
+
+    @pytest.mark.asyncio
+    async def test_session_reset_callback_called_once(self) -> None:
+        """The session reset callback should fire exactly once per rate-limit."""
+        call_count = 0
+
+        def mock_reset():
+            nonlocal call_count
+            call_count += 1
+
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.1,
+            max_backoff_seconds=600.0,
+            session_reset_callback=mock_reset,
+        )
+
+        # 4 concurrent callers — callback should fire exactly once
+        await asyncio.gather(
+            limiter.signal_rate_limit(),
+            limiter.signal_rate_limit(),
+            limiter.signal_rate_limit(),
+            limiter.signal_rate_limit(),
+        )
+        assert call_count == 1, f"Expected callback to fire once, got {call_count}"
+
+    @pytest.mark.asyncio
+    async def test_recovery_mode_active_after_rate_limit(self) -> None:
+        """After a rate limit, recovery mode should be active until success."""
+        limiter = AsyncRateLimiter(
+            delay_seconds=0.0,
+            rate_limit_base_backoff=0.05,
+            max_backoff_seconds=600.0,
+        )
+
+        assert not limiter._recovery_mode
+        await limiter.signal_rate_limit()
+        assert limiter._recovery_mode
+
+        limiter.signal_success()
+        assert not limiter._recovery_mode
+
 
 # =====================================================================
 # Action Category Mapping Tests

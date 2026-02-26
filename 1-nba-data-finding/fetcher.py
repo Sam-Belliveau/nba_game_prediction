@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import Any, Callable
 
 import pandas as pd
@@ -42,6 +43,7 @@ class NBAFetcher:
         self._infinite_patience = infinite_patience
         self._max_backoff = max_backoff_seconds
         self._timeout = request_timeout
+        self._session_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -89,22 +91,25 @@ class NBAFetcher:
     # Retry internals
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _reset_session() -> None:
+    def _reset_session(self) -> None:
         """Close and discard the nba_api class-level requests.Session.
 
         nba_api caches a single Session on NBAHTTP._session (class var).
         After a rate-limit the pooled TCP connection goes stale, but the
         session keeps reusing it.  Closing + resetting forces the next
         call to create a brand-new session with a fresh TCP connection.
+
+        Thread-safe: guarded by ``_session_lock`` so concurrent threads
+        don't race to close/recreate the session simultaneously.
         """
-        try:
-            old = NBAHTTP._session
-            if old is not None:
-                old.close()
-            NBAHTTP._session = None
-        except Exception:
-            pass
+        with self._session_lock:
+            try:
+                old = NBAHTTP._session
+                if old is not None:
+                    old.close()
+                NBAHTTP._session = None
+            except Exception:
+                pass
 
     async def _call_with_retry(
         self, api_call: Callable[[], pd.DataFrame]
@@ -124,9 +129,10 @@ class NBAFetcher:
                 return result
             except Exception as exc:
                 attempt += 1
-                self._reset_session()
 
-                # Trigger global pause for rate-limit style errors
+                # Trigger global pause for rate-limit style errors.
+                # The rate limiter calls _reset_session via its callback
+                # exactly once for the leader; follower tasks just wait.
                 await self._rate_limiter.signal_rate_limit()
 
                 if self._infinite_patience:
