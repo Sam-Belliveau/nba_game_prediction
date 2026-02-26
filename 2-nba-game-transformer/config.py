@@ -13,8 +13,10 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def resolve_device(device_str: str) -> torch.device:
-    """Resolve 'auto' to the best available device (mps > cpu)."""
+    """Resolve 'auto' to the best available device (cuda > mps > cpu)."""
     if device_str == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
         if torch.backends.mps.is_available():
             return torch.device("mps")
         return torch.device("cpu")

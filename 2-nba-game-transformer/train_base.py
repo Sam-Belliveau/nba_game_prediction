@@ -271,6 +271,8 @@ def train_one_epoch(
     ema_decay: float,
     loss_weights: dict[str, float],
     log_interval: int,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    scaler: torch.amp.GradScaler | None = None,
     gui: TrainingGUI | None = None,
 ) -> float:
     model.train()
@@ -285,9 +287,7 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
 
-        with torch.autocast(
-            device_type=device.type, dtype=torch.bfloat16, enabled=use_amp
-        ):
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             outputs = model(**inputs)
 
             log_this_step = (batch_idx + 1) % log_interval == 0
@@ -302,9 +302,16 @@ def train_one_epoch(
                 log_this_step=log_this_step,
             )
 
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
         scheduler.step()
 
         running_loss += loss.detach()
@@ -377,6 +384,7 @@ def evaluate(
     loss_ema: dict[str, float],
     ema_decay: float,
     loss_weights: dict[str, float],
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> float:
     """Run a no-grad forward pass over the validation set and return avg loss."""
     model.eval()
@@ -390,9 +398,7 @@ def evaluate(
     for batch in dataloader:
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
 
-        with torch.autocast(
-            device_type=device.type, dtype=torch.bfloat16, enabled=use_amp
-        ):
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             outputs = model(**inputs)
             loss, _ = compute_multi_task_loss(
                 outputs,
@@ -500,13 +506,15 @@ def main() -> None:
     logger.info("Split: %d train / %d val games", train_size, val_size)
 
     # DataLoaders — data is fully in-memory so workers add serialization
-    # overhead rather than I/O parallelism. MPS doesn't support pin_memory.
+    # overhead rather than I/O parallelism. pin_memory speeds CUDA transfers.
+    use_pin_memory = device.type == "cuda"
     train_loader = DataLoader(
         train_dataset,
         batch_size=config.batch_size,
         shuffle=True,
         num_workers=0,
         drop_last=True,
+        pin_memory=use_pin_memory,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -514,6 +522,7 @@ def main() -> None:
         shuffle=False,
         num_workers=0,
         drop_last=False,
+        pin_memory=use_pin_memory,
     )
 
     # Model
@@ -521,6 +530,15 @@ def main() -> None:
     model = model.to(device)
     total_params = sum(p.numel() for p in model.parameters())
     logger.info("Model parameters: %s", f"{total_params:,}")
+
+    # AMP dtype: Turing (SM 7.x) needs float16 + GradScaler; Ampere+ uses bfloat16
+    if device.type == "cuda":
+        major, _ = torch.cuda.get_device_capability(device)
+        amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
+    else:
+        amp_dtype = torch.bfloat16
+    scaler = torch.amp.GradScaler(enabled=(amp_dtype == torch.float16))
+    logger.info("AMP dtype: %s, GradScaler: %s", amp_dtype, scaler.is_enabled())
 
     # Optional torch.compile
     try:
@@ -628,6 +646,8 @@ def main() -> None:
             config.loss_ema_decay,
             config.loss_weights,
             log_interval=config.log_interval,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
             gui=gui,
         )
         epoch_time = time.monotonic() - epoch_start
@@ -640,6 +660,7 @@ def main() -> None:
             loss_ema,
             config.loss_ema_decay,
             config.loss_weights,
+            amp_dtype=amp_dtype,
         )
 
         logger.info(
