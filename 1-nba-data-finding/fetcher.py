@@ -13,6 +13,7 @@ from typing import Callable
 
 import pandas as pd
 from nba_api.library.http import NBAHTTP
+from nba_api.stats.library.http import NBAStatsHTTP
 from nba_api.stats.endpoints import LeagueGameFinder, PlayByPlayV3
 
 from rate_limiter import AsyncRateLimiter
@@ -93,22 +94,27 @@ class NBAFetcher:
     def _reset_session(self) -> None:
         """Close and discard the nba_api class-level requests.Session.
 
-        nba_api caches a single Session on NBAHTTP._session (class var).
-        After a rate-limit the pooled TCP connection goes stale, but the
-        session keeps reusing it.  Closing + resetting forces the next
-        call to create a brand-new session with a fresh TCP connection.
+        nba_api caches a single Session as a class attribute.  The
+        ``get_session()`` classmethod stores it on whichever subclass
+        calls it — in practice that's ``NBAStatsHTTP``, NOT the parent
+        ``NBAHTTP``.  We must reset on **both** classes; otherwise the
+        subclass attribute shadows the parent and the poisoned session
+        (with stale cookies / connection pool) is quietly reused.
 
         Thread-safe: guarded by ``_session_lock`` so concurrent threads
         don't race to close/recreate the session simultaneously.
         """
         with self._session_lock:
-            try:
-                old = NBAHTTP._session
-                if old is not None:
-                    old.close()
-                NBAHTTP._session = None
-            except Exception:
-                pass
+            # Reset on the subclass (where get_session actually stores it)
+            # and the parent (for completeness).
+            for cls in (NBAStatsHTTP, NBAHTTP):
+                try:
+                    old = cls.__dict__.get("_session")
+                    if old is not None:
+                        old.close()
+                    cls._session = None
+                except Exception:
+                    pass
 
     async def _call_with_retry(
         self, api_call: Callable[[], pd.DataFrame]
