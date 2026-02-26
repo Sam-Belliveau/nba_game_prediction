@@ -184,6 +184,7 @@ def compute_multi_task_loss(
     aux_ns_loss = F.cross_entropy(
         next_scorer_logits.view(-1, 3),
         next_scorer_targets.reshape(-1),
+        ignore_index=255,
     )
     raw_losses.append(("aux_next_scorer", aux_ns_loss))
 
@@ -259,23 +260,29 @@ def train_one_epoch(
     running_loss = torch.tensor(0.0, device=device)
     num_batches = 0
 
+    use_amp = device.type != "cpu"
+
     for batch_idx, batch in enumerate(dataloader):
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
 
         optimizer.zero_grad(set_to_none=True)
-        outputs = model(**inputs)
 
-        log_this_step = (batch_idx + 1) % log_interval == 0
-        loss, loss_dict = compute_multi_task_loss(
-            outputs,
-            batch,
-            model,
-            device,
-            loss_ema,
-            ema_decay,
-            loss_weights,
-            log_this_step=log_this_step,
-        )
+        with torch.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=use_amp
+        ):
+            outputs = model(**inputs)
+
+            log_this_step = (batch_idx + 1) % log_interval == 0
+            loss, loss_dict = compute_multi_task_loss(
+                outputs,
+                batch,
+                model,
+                device,
+                loss_ema,
+                ema_decay,
+                loss_weights,
+                log_this_step=log_this_step,
+            )
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -342,19 +349,25 @@ def evaluate(
     # Use a copy so validation doesn't mutate the training EMA
     val_ema = dict(loss_ema)
 
+    use_amp = device.type != "cpu"
+
     for batch in dataloader:
         inputs = {k: batch[k].to(device, non_blocking=True) for k in INPUT_KEYS}
-        outputs = model(**inputs)
-        loss, _ = compute_multi_task_loss(
-            outputs,
-            batch,
-            model,
-            device,
-            val_ema,
-            ema_decay,
-            loss_weights,
-            log_this_step=False,
-        )
+
+        with torch.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=use_amp
+        ):
+            outputs = model(**inputs)
+            loss, _ = compute_multi_task_loss(
+                outputs,
+                batch,
+                model,
+                device,
+                val_ema,
+                ema_decay,
+                loss_weights,
+                log_this_step=False,
+            )
         running_loss += loss.detach()
         num_batches += 1
 

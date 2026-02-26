@@ -14,11 +14,6 @@ from rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
 
-# Force the server to close the TCP connection after each response.
-# Without this, urllib3 reuses keep-alive connections — which go stale
-# after a rate-limit and cause the next request to hang.
-_HEADERS = {"Connection": "close"}
-
 
 class FetchError(Exception):
     """Raised when an API request fails after all retries."""
@@ -62,7 +57,6 @@ class NBAFetcher:
                 season_nullable=season,
                 season_type_nullable="Regular Season",
                 league_id_nullable="00",
-                headers=_HEADERS,
                 timeout=self._timeout,
             ).get_data_frames()[0]
         )
@@ -83,7 +77,6 @@ class NBAFetcher:
         df = self._call_with_retry(
             lambda: PlayByPlayV3(
                 game_id=game_id,
-                headers=_HEADERS,
                 timeout=self._timeout,
             ).get_data_frames()[0]
         )
@@ -100,7 +93,6 @@ class NBAFetcher:
                 season_nullable=season,
                 season_type_nullable="Regular Season",
                 league_id_nullable="00",
-                headers=_HEADERS,
                 timeout=self._timeout,
             ).get_data_frames()[0]
         )

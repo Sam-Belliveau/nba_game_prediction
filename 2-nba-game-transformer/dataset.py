@@ -244,7 +244,7 @@ class NBAGameDataset(Dataset):
             x_legacys += [_PAD["continuous"]] * pad_len
             y_legacys += [_PAD["continuous"]] * pad_len
             points_totals += [_PAD["continuous"]] * pad_len
-            next_scorer += [2] * pad_len  # pad with "neither"
+            next_scorer += [255] * pad_len  # pad sentinel (ignored by CE loss)
             score_delta += [0.0] * pad_len
             final_margin_list += [0.0] * pad_len
 
