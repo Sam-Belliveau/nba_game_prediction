@@ -72,6 +72,16 @@ class TransformerConfig:
     cache_db_path: str
 
     @property
+    def padded_num_players(self) -> int:
+        """Round up to nearest 512 for cache-friendly sizing & hot-reload headroom."""
+        return (self.num_players + 511) // 512 * 512
+
+    @property
+    def padded_num_teams(self) -> int:
+        """Round up to nearest 8 for cache-friendly sizing & hot-reload headroom."""
+        return (self.num_teams + 7) // 8 * 8
+
+    @property
     def d_model(self) -> int:
         """Inferred d_model = sum of all per-stream embedding dimensions."""
         return (

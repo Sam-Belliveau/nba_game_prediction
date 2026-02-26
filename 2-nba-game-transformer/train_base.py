@@ -517,6 +517,13 @@ def main() -> None:
         dataset.num_players,
         dataset.num_teams,
     )
+    logger.info(
+        "Vocab capacity (padded): players %d → %d, teams %d → %d",
+        dataset.num_players,
+        config.padded_num_players,
+        dataset.num_teams,
+        config.padded_num_teams,
+    )
 
     if len(dataset) == 0:
         logger.error(
@@ -670,53 +677,88 @@ def main() -> None:
                 len(dataset),
             )
 
-            # Check if vocab grew → need model migration
+            # Check if vocab grew
             vocab_grew = (
                 new_num_players > old_num_players or new_num_teams > old_num_teams
             )
             if vocab_grew:
-                logger.info(
-                    "Vocab grew (players %d→%d, teams %d→%d) — migrating model",
-                    old_num_players,
-                    new_num_players,
-                    old_num_teams,
-                    new_num_teams,
+                # Does the new vocab still fit in the padded embedding?
+                fits_in_padding = (
+                    new_num_players <= config.padded_num_players
+                    and new_num_teams <= config.padded_num_teams
                 )
-                # Save current weights
-                save_model = model._orig_mod if hasattr(model, "_orig_mod") else model
-                old_state = save_model.state_dict()
 
-                # Rebuild config with new vocab sizes
-                config = TransformerConfig(
-                    **{
+                if fits_in_padding:
+                    # Vocab fits in padding — just update config bookkeeping,
+                    # no model rebuild or recompilation needed
+                    logger.info(
+                        "Vocab grew (players %d→%d, teams %d→%d) — "
+                        "fits in padded capacity (players %d, teams %d), "
+                        "skipping recompile",
+                        old_num_players,
+                        new_num_players,
+                        old_num_teams,
+                        new_num_teams,
+                        config.padded_num_players,
+                        config.padded_num_teams,
+                    )
+                    config = TransformerConfig(
                         **{
-                            f.name: getattr(config, f.name)
-                            for f in config.__dataclass_fields__.values()
-                        },
-                        "num_players": new_num_players,
-                        "num_teams": new_num_teams,
-                    }
-                )
+                            **{
+                                f.name: getattr(config, f.name)
+                                for f in config.__dataclass_fields__.values()
+                            },
+                            "num_players": new_num_players,
+                            "num_teams": new_num_teams,
+                        }
+                    )
+                else:
+                    # Vocab exceeded padding — full rebuild required
+                    logger.info(
+                        "Vocab grew (players %d→%d, teams %d→%d) — "
+                        "exceeded padded capacity, rebuilding model",
+                        old_num_players,
+                        new_num_players,
+                        old_num_teams,
+                        new_num_teams,
+                    )
+                    # Save current weights
+                    save_model = (
+                        model._orig_mod if hasattr(model, "_orig_mod") else model
+                    )
+                    old_state = save_model.state_dict()
 
-                # Build new model and migrate weights
-                model = CausalNBATransformer(config)
-                model = model.to(device)
-                resized = migrate_model_weights(model, old_state)
-                if resized:
-                    logger.info("Resized layers: %s", resized)
+                    # Rebuild config with new vocab sizes (padding re-applied)
+                    config = TransformerConfig(
+                        **{
+                            **{
+                                f.name: getattr(config, f.name)
+                                for f in config.__dataclass_fields__.values()
+                            },
+                            "num_players": new_num_players,
+                            "num_teams": new_num_teams,
+                        }
+                    )
 
-                # Re-compile
-                try:
-                    model = torch.compile(model)
-                except Exception as e:
-                    logger.warning("torch.compile failed after migration: %s", e)
+                    # Build new model and migrate weights
+                    model = CausalNBATransformer(config)
+                    model = model.to(device)
+                    resized = migrate_model_weights(model, old_state)
+                    if resized:
+                        logger.info("Resized layers: %s", resized)
 
-                # Rebuild optimizer (scheduler rebuilt below regardless)
-                optimizer = torch.optim.AdamW(
-                    model.parameters(),
-                    lr=config.learning_rate,
-                    weight_decay=config.weight_decay,
-                )
+                    # Re-compile
+                    try:
+                        model = torch.compile(model)
+                    except Exception as e:
+                        logger.warning("torch.compile failed after migration: %s", e)
+
+                    # Rebuild optimizer (scheduler rebuilt below regardless)
+                    optimizer = torch.optim.AdamW(
+                        model.parameters(),
+                        lr=config.learning_rate,
+                        weight_decay=config.weight_decay,
+                    )
 
             # Rebuild train/val split with the enlarged dataset
             total = len(dataset)

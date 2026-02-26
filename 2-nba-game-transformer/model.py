@@ -120,11 +120,11 @@ class CausalNBATransformer(nn.Module):
             embedding_dim=config.d_action_dims,
         )
         self.player_embedding = nn.Embedding(
-            num_embeddings=config.num_players,
+            num_embeddings=config.padded_num_players,
             embedding_dim=config.d_player_dims,
         )
         self.team_embedding = nn.Embedding(
-            num_embeddings=config.num_teams,
+            num_embeddings=config.padded_num_teams,
             embedding_dim=config.d_team_dims,
         )
 
@@ -166,8 +166,8 @@ class CausalNBATransformer(nn.Module):
             config.d_model, self.num_points_total_bins
         )
         self.readout_action = nn.Linear(config.d_model, config.num_action_categories)
-        self.readout_player = nn.Linear(config.d_model, config.num_players + 1)
-        self.readout_team = nn.Linear(config.d_model, config.num_teams)
+        self.readout_player = nn.Linear(config.d_model, config.padded_num_players + 1)
+        self.readout_team = nn.Linear(config.d_model, config.padded_num_teams)
 
         # ---- Auxiliary game-state heads (2-layer MLPs for deeper reasoning) ----
         self.next_scorer_head = StreamMLP(
