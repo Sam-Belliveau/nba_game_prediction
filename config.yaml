@@ -31,7 +31,7 @@ model:
   num_teams: 40
 
 training:
-  batch_size: 64
+  batch_size: 32
   learning_rate: 0.0003
   weight_decay: 0.01
   loss_ema_decay: 0.99
