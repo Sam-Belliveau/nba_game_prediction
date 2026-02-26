@@ -82,6 +82,47 @@ def prune_old_checkpoints(
             logger.info("Pruned old checkpoint: %s", p.name)
 
 
+def _build_optimizer(
+    model: torch.nn.Module,
+    lr: float,
+    weight_decay: float,
+) -> torch.optim.AdamW:
+    """Build AdamW with proper weight-decay parameter groups.
+
+    Weight decay is only applied to parameters with ndim >= 2 (weight
+    matrices).  Biases, LayerNorm scale/shift, and 1-D parameters are
+    exempt — decaying them hurts convergence and is mathematically
+    unsound (they have no L2-regularisation interpretation).
+    """
+    decay_params = []
+    no_decay_params = []
+    for param in model.parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+
+    n_decay = sum(p.numel() for p in decay_params)
+    n_no_decay = sum(p.numel() for p in no_decay_params)
+    logger.info(
+        "Optimizer groups: %d decay params (%s), %d no-decay params (%s)",
+        len(decay_params),
+        f"{n_decay:,}",
+        len(no_decay_params),
+        f"{n_no_decay:,}",
+    )
+
+    return torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
+        lr=lr,
+    )
+
+
 def migrate_model_weights(
     model: CausalNBATransformer,
     old_state_dict: dict[str, torch.Tensor],
@@ -598,11 +639,7 @@ def main() -> None:
         logger.warning("torch.compile failed, running without: %s", e)
 
     # Optimizer + Scheduler
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=config.learning_rate,
-        weight_decay=config.weight_decay,
-    )
+    optimizer = _build_optimizer(model, config.learning_rate, config.weight_decay)
     total_steps = config.epochs * len(train_loader)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
@@ -754,10 +791,8 @@ def main() -> None:
                         logger.warning("torch.compile failed after migration: %s", e)
 
                     # Rebuild optimizer (scheduler rebuilt below regardless)
-                    optimizer = torch.optim.AdamW(
-                        model.parameters(),
-                        lr=config.learning_rate,
-                        weight_decay=config.weight_decay,
+                    optimizer = _build_optimizer(
+                        model, config.learning_rate, config.weight_decay
                     )
 
             # Rebuild train/val split with the enlarged dataset
